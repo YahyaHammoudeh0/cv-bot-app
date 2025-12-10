@@ -49,6 +49,8 @@ if "linkedin_logged_in" not in st.session_state:
     st.session_state.linkedin_logged_in = False
 if "api_key" not in st.session_state:
     st.session_state.api_key = ""
+if "show_history" not in st.session_state:
+    st.session_state.show_history = False
 
 
 def check_linkedin_session():
@@ -489,7 +491,87 @@ with st.sidebar:
 
     st.markdown("---")
 
-    if st.button("Reset All"):
+    # History button
+    if st.button("View History", use_container_width=True):
+        st.session_state.show_history = True
+        st.rerun()
+
+    if st.button("Reset All", use_container_width=True):
         for key in list(st.session_state.keys()):
             del st.session_state[key]
         st.rerun()
+
+
+# History View
+if st.session_state.show_history:
+    st.header("Generated CVs History")
+
+    if st.button("← Back to Main"):
+        st.session_state.show_history = False
+        st.rerun()
+
+    st.divider()
+
+    # List all tailored CVs
+    tailored_dir = Path("data/tailored_cvs")
+    if tailored_dir.exists():
+        tex_files = sorted(tailored_dir.glob("*.tex"), key=lambda x: x.stat().st_mtime, reverse=True)
+
+        if tex_files:
+            st.success(f"Found {len(tex_files)} tailored CVs")
+
+            for tex_file in tex_files:
+                pdf_file = tex_file.with_suffix('.pdf')
+
+                # Parse filename for display
+                name_parts = tex_file.stem.replace("cv_", "").split("_")
+                display_name = " ".join(name_parts[:-1]) if len(name_parts) > 1 else tex_file.stem
+                job_id = name_parts[-1] if name_parts else ""
+
+                with st.expander(f"{display_name[:50]}... ({job_id})"):
+                    col1, col2 = st.columns(2)
+
+                    # LaTeX download
+                    with col1:
+                        with open(tex_file, "r") as f:
+                            tex_content = f.read()
+                        st.download_button(
+                            "Download LaTeX",
+                            tex_content,
+                            file_name=tex_file.name,
+                            key=f"hist_tex_{tex_file.stem}"
+                        )
+
+                    # PDF download
+                    with col2:
+                        if pdf_file.exists():
+                            with open(pdf_file, "rb") as f:
+                                pdf_content = f.read()
+                            st.download_button(
+                                "Download PDF",
+                                pdf_content,
+                                file_name=pdf_file.name,
+                                mime="application/pdf",
+                                key=f"hist_pdf_{tex_file.stem}"
+                            )
+                        else:
+                            if st.button("Generate PDF", key=f"hist_gen_{tex_file.stem}"):
+                                from resume.latex_generator import compile_latex_to_pdf
+                                with st.spinner("Compiling..."):
+                                    result = compile_latex_to_pdf(str(tex_file))
+                                    if result:
+                                        st.success("Done!")
+                                        st.rerun()
+                                    else:
+                                        st.error("Failed")
+
+                    # Show modification time
+                    from datetime import datetime
+                    mtime = datetime.fromtimestamp(tex_file.stat().st_mtime)
+                    st.caption(f"Created: {mtime.strftime('%Y-%m-%d %H:%M')}")
+        else:
+            st.info("No tailored CVs found yet. Run a search to generate some!")
+    else:
+        st.info("No tailored CVs directory found.")
+
+    st.stop()  # Don't show the rest of the UI when viewing history
