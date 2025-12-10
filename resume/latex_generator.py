@@ -279,6 +279,21 @@ def compile_latex_to_pdf(latex_path: str, output_path: Optional[str] = None) -> 
         # Copy tex file to temp dir
         shutil.copy(latex_path, temp_tex)
 
+        # Copy any .cls, .sty, .bst files from source directory (dependencies)
+        source_dir = latex_path.parent
+        for ext in ['*.cls', '*.sty', '*.bst', '*.bib']:
+            for dep_file in source_dir.glob(ext):
+                shutil.copy(dep_file, temp_dir / dep_file.name)
+
+        # Also check project's data/ directory for common class files
+        project_data_dir = Path(__file__).parent.parent / 'data'
+        if project_data_dir.exists():
+            for ext in ['*.cls', '*.sty']:
+                for dep_file in project_data_dir.glob(ext):
+                    dest = temp_dir / dep_file.name
+                    if not dest.exists():  # Don't overwrite if already copied
+                        shutil.copy(dep_file, dest)
+
         try:
             # Run pdflatex twice (for references)
             for i in range(2):
