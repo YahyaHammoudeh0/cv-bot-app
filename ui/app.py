@@ -47,6 +47,10 @@ if "search_results" not in st.session_state:
     st.session_state.search_results = None
 if "linkedin_logged_in" not in st.session_state:
     st.session_state.linkedin_logged_in = False
+if "api_key" not in st.session_state:
+    st.session_state.api_key = ""
+if "api_provider" not in st.session_state:
+    st.session_state.api_provider = "openai"
 
 
 def check_linkedin_session():
@@ -434,6 +438,39 @@ elif st.session_state.step == 4:
 # Sidebar
 with st.sidebar:
     st.header("CV Bot")
+    st.markdown("---")
+
+    # API Key Configuration
+    st.subheader("API Configuration")
+
+    api_provider = st.selectbox(
+        "Provider",
+        ["openai", "anthropic"],
+        index=0 if st.session_state.api_provider == "openai" else 1,
+        key="api_provider_select"
+    )
+    st.session_state.api_provider = api_provider
+
+    api_key = st.text_input(
+        "API Key",
+        value=st.session_state.api_key,
+        type="password",
+        placeholder="sk-..." if api_provider == "openai" else "sk-ant-...",
+        help=f"Enter your {api_provider.title()} API key"
+    )
+    st.session_state.api_key = api_key
+
+    # Set environment variable when key is provided
+    if api_key:
+        import os
+        if api_provider == "openai":
+            os.environ["OPENAI_API_KEY"] = api_key
+        else:
+            os.environ["ANTHROPIC_API_KEY"] = api_key
+        st.success(f"{api_provider.title()} API key set")
+    else:
+        st.warning("API key required for AI features")
+
     st.markdown("---")
 
     st.subheader("How it works")
