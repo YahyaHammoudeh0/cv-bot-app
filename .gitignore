@@ -1,0 +1,49 @@
+# Python
+__pycache__/
+*.py[cod]
+*.so
+venv/
+.venv/
+*.egg-info/
+
+# Environment
+.env
+.env.local
+
+# IDE
+.vscode/
+.idea/
+*.swp
+
+# Data (user-specific - keep only .gitkeep)
+data/browser_profile/
+data/output/
+data/tailored_cvs/
+data/uploads/
+data/*.db
+data/*.pdf
+!data/.gitkeep
+!data/resume_faangpath.tex
+
+# Logs
+*.log
+
+# Testing
+.pytest_cache/
+.mypy_cache/
+
+# OS
+.DS_Store
+
+# Temp files
+*.tmp
+/tmp/
+
+# HTML dumps
+*.html
+*_files/
+
+# Images
+*.png
+*.jpg
+database/*.db

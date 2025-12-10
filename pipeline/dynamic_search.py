@@ -1,0 +1,422 @@
+"""Dynamic search pipeline - CV to applications."""
+
+import asyncio
+import logging
+from typing import List, Dict, Any, Optional
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+from .job_suggester import JobSuggester, JobTitleSuggestion
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class JobMatch:
+    """A job that matches the CV."""
+
+    job_id: str
+    title: str
+    company: str
+    location: str
+    url: str
+    description: str
+    easy_apply: bool
+    match_score: float  # From bouncer analysis
+    match_reason: str
+    search_query: str  # Which query found this job
+    cover_letter: Optional[str] = None
+    tailored_cv_path: Optional[str] = None
+
+
+@dataclass
+class PipelineResult:
+    """Result of the full pipeline run."""
+
+    resume_name: str
+    suggested_titles: List[JobTitleSuggestion]
+    total_jobs_found: int
+    eligible_jobs: List[JobMatch]
+    rejected_count: int
+    search_duration_seconds: float
+    timestamp: datetime = field(default_factory=datetime.utcnow)
+
+
+class DynamicSearchPipeline:
+    """
+    Full pipeline: CV -> Job Titles -> Search -> Filter -> Cover Letters
+
+    Usage:
+        pipeline = DynamicSearchPipeline()
+        result = await pipeline.run(resume_path="cv.tex", location="Remote")
+    """
+
+    def __init__(
+        self,
+        max_pages_per_query: int = 5,
+        max_jobs_per_query: int = 125,
+        generate_cover_letters: bool = True,
+        tailor_cvs: bool = True,
+        headless: bool = False,
+    ):
+        self.max_pages = max_pages_per_query
+        self.max_jobs = max_jobs_per_query
+        self.generate_cover_letters = generate_cover_letters
+        self.tailor_cvs = tailor_cvs
+        self.headless = headless
+
+        # Lazy-loaded components
+        self._llm_client = None
+        self._bouncer = None
+        self._cover_letter_gen = None
+        self._original_latex = None
+
+    @property
+    def llm_client(self):
+        if self._llm_client is None:
+            from core.llm_client import create_llm_client
+            self._llm_client = create_llm_client()
+        return self._llm_client
+
+    @property
+    def bouncer(self):
+        if self._bouncer is None:
+            from bouncer.visa_rules import create_bouncer
+            self._bouncer = create_bouncer()
+        return self._bouncer
+
+    async def run(
+        self,
+        resume_path: str,
+        location: str = "Remote",
+        custom_titles: Optional[List[str]] = None,
+        max_titles: int = 5,
+    ) -> PipelineResult:
+        """
+        Run the full pipeline.
+
+        Args:
+            resume_path: Path to resume file (LaTeX)
+            location: Location to search
+            custom_titles: Optional custom job titles (skips suggestion)
+            max_titles: Max number of job titles to search
+
+        Returns:
+            PipelineResult with all matched jobs
+        """
+        start_time = datetime.utcnow()
+
+        # Step 1: Parse resume
+        logger.info(f"[Pipeline] Parsing resume: {resume_path}")
+        parsed_resume = self._parse_resume(resume_path)
+        logger.info(f"[Pipeline] Resume parsed for: {parsed_resume.get('name', 'Unknown')}")
+
+        # Step 2: Get job title suggestions (or use custom)
+        if custom_titles:
+            suggested_titles = [
+                JobTitleSuggestion(t, 1.0, [], "User specified")
+                for t in custom_titles
+            ]
+        else:
+            logger.info("[Pipeline] Suggesting job titles from CV...")
+            suggester = JobSuggester(self.llm_client)
+            suggested_titles = await suggester.suggest_from_resume_async(
+                parsed_resume, max_suggestions=max_titles
+            )
+            logger.info(f"[Pipeline] Suggested {len(suggested_titles)} job titles")
+
+        # Step 3: Search LinkedIn with all titles in parallel
+        search_queries = [s.title for s in suggested_titles[:max_titles]]
+        logger.info(f"[Pipeline] Searching LinkedIn for: {search_queries}")
+
+        all_jobs = await self._parallel_search(search_queries, location)
+        logger.info(f"[Pipeline] Found {len(all_jobs)} total jobs")
+
+        # Step 4: Filter with bouncer (CV fit + visa)
+        logger.info("[Pipeline] Analyzing jobs with bouncer...")
+        eligible_jobs, rejected_count = await self._filter_jobs(all_jobs, parsed_resume)
+        logger.info(f"[Pipeline] {len(eligible_jobs)} eligible, {rejected_count} rejected")
+
+        # Step 5: Generate cover letters for eligible jobs
+        if self.generate_cover_letters and eligible_jobs:
+            logger.info(f"[Pipeline] Generating cover letters for {len(eligible_jobs)} jobs...")
+            await self._generate_cover_letters(eligible_jobs, parsed_resume)
+
+        # Step 6: Tailor CVs for eligible jobs
+        if self.tailor_cvs and eligible_jobs and self._original_latex:
+            logger.info(f"[Pipeline] Tailoring CVs for {len(eligible_jobs)} jobs...")
+            await self._tailor_cvs(eligible_jobs, parsed_resume)
+
+        duration = (datetime.utcnow() - start_time).total_seconds()
+
+        return PipelineResult(
+            resume_name=parsed_resume.get("name", "Unknown"),
+            suggested_titles=suggested_titles,
+            total_jobs_found=len(all_jobs),
+            eligible_jobs=eligible_jobs,
+            rejected_count=rejected_count,
+            search_duration_seconds=duration,
+        )
+
+    def _parse_resume(self, resume_path: str) -> Dict[str, Any]:
+        """Parse resume file and store original LaTeX if available."""
+        path = Path(resume_path)
+
+        if path.suffix == ".tex":
+            from resume.latex_parser import parse_resume
+            # Store original LaTeX for tailoring
+            with open(path, "r") as f:
+                self._original_latex = f.read()
+            return parse_resume(str(path)).to_dict()
+        elif path.suffix == ".json":
+            import json
+            with open(path) as f:
+                return json.load(f)
+        else:
+            raise ValueError(f"Unsupported resume format: {path.suffix}")
+
+    async def _parallel_search(
+        self,
+        queries: List[str],
+        location: str,
+    ) -> List[Dict[str, Any]]:
+        """Search LinkedIn with multiple queries using the working LinkedInFastScraper."""
+        import random
+        from platforms.linkedin_fast import LinkedInFastScraper
+
+        scraper = LinkedInFastScraper(headless=self.headless)
+        all_jobs = []
+        seen_ids = set()
+
+        try:
+            await scraper.start()
+
+            # Search each query sequentially using the working search_jobs method
+            for i, query in enumerate(queries):
+                # Rate limit protection: wait 20-40 seconds between searches
+                if i > 0:
+                    delay = random.uniform(20, 40)
+                    logger.info(f"[Pipeline] Waiting {delay:.0f}s before next search (rate limit protection)...")
+                    await asyncio.sleep(delay)
+
+                logger.info(f"[Pipeline] Searching ({i+1}/{len(queries)}): {query}")
+
+                # Use the existing, working search_jobs method with retry
+                jobs = []
+                for attempt in range(3):
+                    try:
+                        jobs = await scraper.search_jobs(
+                            query=query,
+                            location=location,
+                            max_jobs=self.max_jobs // len(queries),  # Split max_jobs across queries
+                            max_pages=self.max_pages,
+                            get_details=True,
+                        )
+                        if jobs:  # Success
+                            break
+                    except Exception as e:
+                        logger.warning(f"[Pipeline] Search attempt {attempt + 1} failed: {e}")
+                        if attempt < 2:
+                            wait_time = 30 * (attempt + 1)  # 30s, 60s backoff
+                            logger.info(f"[Pipeline] Waiting {wait_time}s before retry...")
+                            await asyncio.sleep(wait_time)
+
+                # Add search_query field and deduplicate
+                for job in jobs:
+                    if job['id'] not in seen_ids:
+                        seen_ids.add(job['id'])
+                        job['search_query'] = query
+                        all_jobs.append(job)
+
+                logger.info(f"[Pipeline] {query}: {len(jobs)} jobs found, {len(all_jobs)} total")
+
+        finally:
+            await scraper.stop()
+
+        return all_jobs
+
+    async def _filter_jobs(
+        self,
+        jobs: List[Dict[str, Any]],
+        resume: Dict[str, Any],
+    ) -> tuple:
+        """Filter jobs with bouncer."""
+        eligible = []
+        rejected = 0
+
+        for job in jobs:
+            job_data = {
+                "title": job.get("title", ""),
+                "company": job.get("company", ""),
+                "location": job.get("location", "Remote"),
+                "description": job.get("description", ""),
+            }
+
+            decision = await self.bouncer.check_async(job_data)
+
+            if decision.eligible:
+                eligible.append(JobMatch(
+                    job_id=job["id"],
+                    title=job.get("title", ""),
+                    company=job.get("company", ""),
+                    location=job.get("location", "Remote"),
+                    url=job["url"],
+                    description=job.get("description", "")[:1000],
+                    easy_apply=job.get("easy_apply", False),
+                    match_score=decision.confidence,
+                    match_reason=decision.reason,
+                    search_query=job.get("search_query", ""),
+                ))
+            else:
+                rejected += 1
+
+        return eligible, rejected
+
+    async def _generate_cover_letters(
+        self,
+        jobs: List[JobMatch],
+        resume: Dict[str, Any],
+    ):
+        """Generate cover letters for matched jobs."""
+        from cover_letter.generator import CoverLetterGenerator, CoverLetterVariant
+
+        generator = CoverLetterGenerator(self.llm_client, resume)
+
+        for job in jobs[:10]:  # Limit to 10 cover letters
+            try:
+                job_data = {
+                    "title": job.title,
+                    "company": job.company,
+                    "description": job.description,
+                }
+                result = await generator.generate_async(job_data, CoverLetterVariant.STANDARD)
+                job.cover_letter = result.content
+            except Exception as e:
+                logger.warning(f"Failed to generate cover letter for {job.title}: {e}")
+
+    async def _tailor_cvs(
+        self,
+        jobs: List[JobMatch],
+        resume: Dict[str, Any],
+    ):
+        """Tailor CVs for matched jobs using LLM analysis."""
+        from resume.resume_tailor import ResumeTailor
+
+        if not self._original_latex:
+            logger.warning("No original LaTeX content available for tailoring")
+            return
+
+        tailor = ResumeTailor(self.llm_client, self._original_latex, resume)
+        output_dir = Path("data/tailored_cvs")
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        for job in jobs[:10]:  # Limit to 10 tailored CVs
+            try:
+                # Extract requirements from job description
+                requirements = self._extract_requirements(job.description)
+
+                # Use LLM-enhanced tailoring
+                result = await tailor.tailor_with_llm(
+                    job_title=job.title,
+                    job_description=job.description,
+                    requirements=requirements,
+                )
+
+                # Save tailored CV
+                safe_company = "".join(c if c.isalnum() else "_" for c in job.company[:20])
+                safe_title = "".join(c if c.isalnum() else "_" for c in job.title[:30])
+                filename = f"cv_{safe_company}_{safe_title}_{job.job_id[:8]}.tex"
+                output_path = output_dir / filename
+
+                with open(output_path, "w") as f:
+                    f.write(result.tailored_latex)
+
+                job.tailored_cv_path = str(output_path)
+                logger.info(f"Tailored CV saved: {output_path}")
+
+            except Exception as e:
+                logger.warning(f"Failed to tailor CV for {job.title}: {e}")
+
+    def _extract_requirements(self, description: str) -> List[str]:
+        """Extract key requirements from job description."""
+        requirements = []
+
+        # Split into sentences/bullet points
+        lines = description.replace("\n", ". ").split(". ")
+
+        # Look for requirement-like patterns
+        requirement_keywords = [
+            "experience", "required", "must have", "proficient",
+            "knowledge of", "familiar with", "skills", "ability to",
+            "years", "degree", "bachelor", "master"
+        ]
+
+        for line in lines:
+            line = line.strip()
+            if len(line) > 20:
+                line_lower = line.lower()
+                if any(kw in line_lower for kw in requirement_keywords):
+                    requirements.append(line[:200])
+
+        return requirements[:15]  # Limit to top 15 requirements
+
+
+async def run_pipeline(
+    resume_path: str,
+    location: str = "Remote",
+    titles: Optional[List[str]] = None,
+) -> PipelineResult:
+    """Convenience function to run the pipeline."""
+    pipeline = DynamicSearchPipeline()
+    return await pipeline.run(resume_path, location, custom_titles=titles)
+
+
+# CLI test
+if __name__ == "__main__":
+    import sys
+
+    async def main():
+        resume_path = sys.argv[1] if len(sys.argv) > 1 else "data/resume_faangpath.tex"
+        location = sys.argv[2] if len(sys.argv) > 2 else "Remote"
+
+        print(f"\n{'='*60}")
+        print("DYNAMIC SEARCH PIPELINE")
+        print(f"{'='*60}")
+        print(f"Resume: {resume_path}")
+        print(f"Location: {location}\n")
+
+        pipeline = DynamicSearchPipeline(
+            max_pages_per_query=3,
+            generate_cover_letters=False,  # Skip for speed in test
+            tailor_cvs=False,  # Skip for speed in test
+        )
+
+        result = await pipeline.run(resume_path, location, max_titles=3)
+
+        print(f"\n{'='*60}")
+        print("RESULTS")
+        print(f"{'='*60}")
+        print(f"Candidate: {result.resume_name}")
+        print(f"Duration: {result.search_duration_seconds:.1f}s")
+        print(f"\nSuggested Titles:")
+        for t in result.suggested_titles:
+            print(f"  - {t.title} ({t.relevance_score:.0%})")
+
+        print(f"\nJobs Found: {result.total_jobs_found}")
+        print(f"Eligible: {len(result.eligible_jobs)}")
+        print(f"Rejected: {result.rejected_count}")
+
+        print(f"\nTop Eligible Jobs:")
+        for i, job in enumerate(result.eligible_jobs[:10], 1):
+            print(f"\n{i}. {job.title}")
+            print(f"   Company: {job.company}")
+            print(f"   Match: {job.match_score:.0%}")
+            print(f"   Query: {job.search_query}")
+            print(f"   URL: {job.url}")
+            if job.tailored_cv_path:
+                print(f"   Tailored CV: {job.tailored_cv_path}")
+            if job.cover_letter:
+                print(f"   Cover Letter: [Generated]")
+
+    asyncio.run(main())

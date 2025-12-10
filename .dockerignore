@@ -1,0 +1,50 @@
+# Git
+.git
+.gitignore
+
+# Python
+__pycache__
+*.pyc
+*.pyo
+*.pyd
+.Python
+*.so
+.eggs
+*.egg-info
+.pytest_cache
+.mypy_cache
+.ruff_cache
+
+# Virtual environments
+venv
+.venv
+env
+.env.local
+
+# IDE
+.vscode
+.idea
+*.swp
+*.swo
+
+# Data (mounted as volume instead)
+data/browser_profile/*
+data/output/*
+!data/.gitkeep
+
+# Logs
+*.log
+logs/
+
+# Build
+build/
+dist/
+
+# Docs
+*.md
+!README.md
+
+# Tests
+tests/
+*_test.py
+test_*.py

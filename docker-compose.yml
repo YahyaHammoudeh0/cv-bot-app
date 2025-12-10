@@ -1,0 +1,30 @@
+version: '3.8'
+
+services:
+  cv-bot:
+    build: .
+    container_name: cv-bot
+    ports:
+      - "8501:8501"
+    volumes:
+      # Persist browser profile for LinkedIn login
+      - ./data/browser_profile:/app/data/browser_profile
+      # Output directory for generated CVs
+      - ./data/output:/app/data/output
+      # Mount resumes directory
+      - ./data:/app/data
+    environment:
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+    # For GUI access (optional - for non-headless mode)
+    # Uncomment if you want to see the browser
+    # environment:
+    #   - DISPLAY=${DISPLAY}
+    # volumes:
+    #   - /tmp/.X11-unix:/tmp/.X11-unix
+    restart: unless-stopped
+    # Security options for Chrome
+    security_opt:
+      - seccomp:unconfined
+    # Shared memory for Chrome
+    shm_size: '2gb'
