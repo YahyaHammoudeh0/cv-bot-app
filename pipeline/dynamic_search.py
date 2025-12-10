@@ -8,6 +8,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .job_suggester import JobSuggester, JobTitleSuggestion
+from resume.latex_generator import compile_latex_to_pdf
 
 logger = logging.getLogger(__name__)
 
@@ -334,6 +335,11 @@ class DynamicSearchPipeline:
 
                 job.tailored_cv_path = str(output_path)
                 logger.info(f"Tailored CV saved: {output_path}")
+
+                # Auto-compile to PDF
+                pdf_path = compile_latex_to_pdf(str(output_path))
+                if pdf_path:
+                    logger.info(f"PDF generated: {pdf_path}")
 
             except Exception as e:
                 logger.warning(f"Failed to tailor CV for {job.title}: {e}")
