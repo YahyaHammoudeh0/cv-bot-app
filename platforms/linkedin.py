@@ -1,6 +1,7 @@
 """LinkedIn job platform adapter - uses fast direct scraping for search, LLM for applying."""
 
 import logging
+import re
 from typing import List, Dict, Any, Optional
 from .base_platform import BasePlatform, JobListing, ApplicationResult
 from .linkedin_fast import LinkedInFastScraper
@@ -97,6 +98,142 @@ class LinkedInPlatform(BasePlatform):
 
         logger.info(f"[LinkedIn] Fast search complete: {len(jobs)} jobs found with details")
         return jobs
+
+    async def scrape_easy_apply_questions(
+        self,
+        job: JobListing,
+        resume_context: str = "",
+    ) -> dict:
+        """
+        Scrape all questions from a LinkedIn Easy Apply form.
+        
+        Traverses the entire form (multiple pages), filling required fields
+        to enable navigation, but STOPS before submitting.
+        
+        Args:
+            job: The job listing to scrape questions from
+            resume_context: User's resume text for generating answers
+            
+        Returns:
+            Dict with 'questions' list and 'success' bool
+        """
+        if not job.easy_apply:
+            return {"success": False, "error": "Job does not support Easy Apply", "questions": []}
+        
+        logger.info(f"[LinkedIn] Scraping Easy Apply questions for: {job.title} at {job.company}")
+        
+        # Build the prompt for the browser agent
+        task = f"""Scrape ALL questions from a LinkedIn Easy Apply application form.
+
+Job URL: {job.url}
+
+CRITICAL SAFETY RULE: DO NOT SUBMIT THE APPLICATION. Stop when you see "Review" or "Submit application" button.
+
+Steps:
+1. Navigate to the job posting: {job.url}
+2. Click the "Easy Apply" button to open the application modal
+3. For EACH page of the application form:
+   a. Extract ALL form fields (questions) you see:
+      - Text inputs (label + current value if any)
+      - Dropdowns/selects (label + all options)
+      - Radio buttons (label + all options)
+      - Checkboxes (label)
+      - Text areas (label)
+   b. For REQUIRED fields that block the "Next" button:
+      - Fill with reasonable placeholder values to enable navigation
+      - Use these defaults: phone="555-555-5555", years of experience="3"
+   c. Click "Next" to proceed to the next page
+   d. Repeat until you reach the final review/submit page
+4. When you see "Review application" or "Submit application" - STOP IMMEDIATELY
+5. Close the modal by clicking X or pressing Escape
+
+Resume context for generating relevant answers:
+{resume_context[:2000] if resume_context else "No resume provided"}
+
+Return a JSON object with this EXACT structure:
+{{
+  "success": true,
+  "pages_found": 3,
+  "questions": [
+    {{
+      "page": 1,
+      "label": "Phone number",
+      "type": "text",
+      "required": true,
+      "options": null,
+      "suggested_answer": "Your phone number",
+      "confidence": "high"
+    }},
+    {{
+      "page": 1,
+      "label": "How many years of experience do you have with Python?",
+      "type": "text",
+      "required": true,
+      "options": null,
+      "suggested_answer": "5",
+      "confidence": "medium"
+    }},
+    {{
+      "page": 2,
+      "label": "Are you authorized to work in the US?",
+      "type": "radio",
+      "required": true,
+      "options": ["Yes", "No"],
+      "suggested_answer": "Yes",
+      "confidence": "low"
+    }}
+  ]
+}}
+
+For "confidence":
+- "high" = answer is directly from resume or obvious
+- "medium" = reasonable guess based on context
+- "low" = pure guess, user should verify
+"""
+
+        try:
+            result = await self.agent.execute_task(task, max_steps=60)
+            
+            if result.success and result.final_result:
+                import json
+                
+                data = result.final_result
+                if isinstance(data, str):
+                    # Try to extract JSON from the response
+                    json_match = re.search(r'\{[\s\S]*\}', data)
+                    if json_match:
+                        data = json.loads(json_match.group())
+                    else:
+                        return {
+                            "success": False,
+                            "error": "Could not parse response as JSON",
+                            "questions": [],
+                            "raw_response": data[:500]
+                        }
+                
+                return {
+                    "success": True,
+                    "questions": data.get("questions", []),
+                    "pages_found": data.get("pages_found", 0),
+                    "job_title": job.title,
+                    "company": job.company,
+                }
+            else:
+                return {
+                    "success": False,
+                    "error": "Browser agent task failed",
+                    "errors": result.errors,
+                    "questions": []
+                }
+                
+        except Exception as e:
+            logger.error(f"[LinkedIn] Error scraping Easy Apply questions: {e}")
+            return {
+                "success": False,
+                "error": str(e),
+                "questions": []
+            }
+
 
     async def get_job_details(self, job: JobListing) -> JobListing:
         """

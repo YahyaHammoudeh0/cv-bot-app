@@ -1,6 +1,7 @@
 """Dynamic search pipeline - CV to applications."""
 
 import asyncio
+import json
 import logging
 from typing import List, Dict, Any, Optional
 from dataclasses import dataclass, field
@@ -9,6 +10,7 @@ from pathlib import Path
 
 from .job_suggester import JobSuggester, JobTitleSuggestion
 from resume.latex_generator import compile_latex_to_pdf
+from database.models import init_db, get_session, Run, Job, RunJob, TailoredCV
 
 logger = logging.getLogger(__name__)
 
@@ -60,18 +62,21 @@ class DynamicSearchPipeline:
         generate_cover_letters: bool = True,
         tailor_cvs: bool = True,
         headless: bool = False,
+        database_session = None,
     ):
         self.max_pages = max_pages_per_query
         self.max_jobs = max_jobs_per_query
         self.generate_cover_letters = generate_cover_letters
         self.tailor_cvs = tailor_cvs
         self.headless = headless
+        self._session = database_session
 
         # Lazy-loaded components
         self._llm_client = None
         self._bouncer = None
         self._cover_letter_gen = None
         self._original_latex = None
+        self._run_id = None
 
     @property
     def llm_client(self):
@@ -86,6 +91,15 @@ class DynamicSearchPipeline:
             from bouncer.visa_rules import create_bouncer
             self._bouncer = create_bouncer()
         return self._bouncer
+
+    @property
+    def session(self):
+        if self._session is None:
+            from database.models import init_db
+            from config.settings import settings
+            init_db(settings.database_url)
+            self._session = get_session()
+        return self._session
 
     async def run(
         self,
@@ -108,6 +122,19 @@ class DynamicSearchPipeline:
         """
         start_time = datetime.utcnow()
 
+        # Create run record
+        self._run = Run(
+            resume_name=Path(resume_path).stem,
+            location=location,
+            search_queries=json.dumps(custom_titles or []),
+            status="running",
+            created_at=datetime.utcnow(),
+        )
+        self.session.add(self._run)
+        self.session.commit()
+        self._run_id = self._run.id
+        logger.info(f"[Pipeline] Created run record: {self._run.id}")
+
         # Step 1: Parse resume
         logger.info(f"[Pipeline] Parsing resume: {resume_path}")
         parsed_resume = self._parse_resume(resume_path)
@@ -119,6 +146,7 @@ class DynamicSearchPipeline:
                 JobTitleSuggestion(t, 1.0, [], "User specified")
                 for t in custom_titles
             ]
+            search_queries = custom_titles
         else:
             logger.info("[Pipeline] Suggesting job titles from CV...")
             suggester = JobSuggester(self.llm_client)
@@ -126,6 +154,11 @@ class DynamicSearchPipeline:
                 parsed_resume, max_suggestions=max_titles
             )
             logger.info(f"[Pipeline] Suggested {len(suggested_titles)} job titles")
+            search_queries = [s.title for s in suggested_titles]
+
+        # Update run with actual search queries
+        self._run.search_queries = json.dumps(search_queries[:max_titles])
+        self.session.commit()
 
         # Step 3: Search LinkedIn with all titles in parallel
         search_queries = [s.title for s in suggested_titles[:max_titles]]
@@ -150,6 +183,17 @@ class DynamicSearchPipeline:
             await self._tailor_cvs(eligible_jobs, parsed_resume)
 
         duration = (datetime.utcnow() - start_time).total_seconds()
+
+        # Update run record with final results
+        if self._run:
+            self._run.total_jobs_found = len(all_jobs)
+            self._run.eligible_jobs_count = len(eligible_jobs)
+            self._run.rejected_count = rejected_count
+            self._run.search_duration_seconds = duration
+            self._run.status = "completed"
+            self._run.completed_at = datetime.utcnow()
+            self.session.commit()
+            logger.info(f"[Pipeline] Updated run record {self._run.id} with results")
 
         return PipelineResult(
             resume_name=parsed_resume.get("name", "Unknown"),
@@ -176,6 +220,62 @@ class DynamicSearchPipeline:
                 return json.load(f)
         else:
             raise ValueError(f"Unsupported resume format: {path.suffix}")
+
+    def _save_job_to_database(self, job_data: Dict[str, Any], decision) -> Job:
+        """
+        Save job to database and associate with current run.
+
+        Args:
+            job_data: Job dict from scraper
+            decision: Bouncer decision object
+
+        Returns:
+            Job database record
+        """
+        # Check if job already exists by URL
+        existing = self.session.query(Job).filter(Job.url == job_data.get("url")).first()
+        if existing:
+            job = existing
+        else:
+            # Create new job record
+            job = Job(
+                platform="linkedin",
+                platform_job_id=job_data.get("id", ""),
+                url=job_data.get("url", ""),
+                title=job_data.get("title", ""),
+                company=job_data.get("company", ""),
+                location=job_data.get("location", "Remote"),
+                description=job_data.get("description", ""),
+                requirements="",  # Not available from scraper
+                salary=job_data.get("salary", ""),
+                posted_date=None,  # Not available
+                discovered_date=datetime.utcnow(),
+                is_easy_apply=job_data.get("easy_apply", False),
+                is_remote="remote" in job_data.get("location", "").lower(),
+            )
+            self.session.add(job)
+
+        # Update bouncer analysis
+        job.bouncer_eligible = decision.eligible
+        job.bouncer_confidence = decision.confidence
+        job.bouncer_reason = decision.reason
+        job.bouncer_method = "llm"  # Assuming LLM bouncer
+        job.bouncer_analyzed_at = datetime.utcnow()
+
+        self.session.commit()
+
+        # Create association with run if not already exists
+        if self._run_id:
+            existing_assoc = self.session.query(RunJob).filter(
+                RunJob.run_id == self._run_id,
+                RunJob.job_id == job.id
+            ).first()
+            if not existing_assoc:
+                run_job = RunJob(run_id=self._run_id, job_id=job.id)
+                self.session.add(run_job)
+                self.session.commit()
+
+        return job
 
     async def _parallel_search(
         self,
@@ -255,6 +355,12 @@ class DynamicSearchPipeline:
             }
 
             decision = await self.bouncer.check_async(job_data)
+
+            # Save job to database with bouncer decision (model justification)
+            try:
+                self._save_job_to_database(job, decision)
+            except Exception as e:
+                logger.warning(f"Failed to save job to database: {e}")
 
             if decision.eligible:
                 eligible.append(JobMatch(
@@ -340,6 +446,48 @@ class DynamicSearchPipeline:
                 pdf_path = compile_latex_to_pdf(str(output_path))
                 if pdf_path:
                     logger.info(f"PDF generated: {pdf_path}")
+
+                # Save tailored CV record to database
+                try:
+                    # Find the job database record
+                    db_job = self.session.query(Job).filter(
+                        Job.platform == "linkedin",
+                        Job.platform_job_id == job.job_id
+                    ).first()
+                    if db_job and self._run_id:
+                        # Read LaTeX content
+                        with open(output_path, "r") as f:
+                            latex_content = f.read()
+
+                        # Check if tailored CV with this path already exists
+                        existing_cv = self.session.query(TailoredCV).filter(
+                            TailoredCV.file_path == str(output_path)
+                        ).first()
+                        
+                        if existing_cv:
+                            # Update existing record
+                            existing_cv.latex_content = latex_content
+                            existing_cv.pdf_path = str(pdf_path) if pdf_path else None
+                            existing_cv.run_id = self._run_id
+                            existing_cv.job_id = db_job.id
+                            logger.info(f"Updated existing tailored CV record for job {db_job.id}")
+                        else:
+                            # Create new record
+                            tailored_cv = TailoredCV(
+                                run_id=self._run_id,
+                                job_id=db_job.id,
+                                file_path=str(output_path),
+                                latex_content=latex_content,
+                                pdf_path=str(pdf_path) if pdf_path else None,
+                                created_at=datetime.utcnow()
+                            )
+                            self.session.add(tailored_cv)
+                            logger.info(f"Saved tailored CV record to database for job {db_job.id}")
+                        
+                        self.session.commit()
+                except Exception as e:
+                    self.session.rollback()  # Recover from any constraint errors
+                    logger.warning(f"Failed to save tailored CV to database: {e}")
 
             except Exception as e:
                 logger.warning(f"Failed to tailor CV for {job.title}: {e}")
