@@ -68,6 +68,7 @@ class PDFResumeParser:
 
         # Clean the text
         lines = [line.strip() for line in full_text.split("\n") if line.strip()]
+        lines = self._merge_hyphenated_linebreaks(lines)
 
         # Extract contact info from first few lines
         self._extract_contact_info(lines[:10])
@@ -91,6 +92,49 @@ class PDFResumeParser:
                 self._parse_summary(section_lines)
 
         return self.resume
+
+    def _merge_hyphenated_linebreaks(self, lines: List[str]) -> List[str]:
+        """
+        Merge PDF-extracted linebreak hyphenation artifacts.
+
+        Example:
+            ["im-", "proving catalogue consistency."] -> ["improving catalogue consistency."]
+        """
+        merged: List[str] = []
+        i = 0
+        while i < len(lines):
+            line = lines[i]
+            if (
+                line.endswith("-")
+                and len(line) >= 2
+                and i + 1 < len(lines)
+            ):
+                nxt = lines[i + 1]
+                if nxt and nxt[0].islower() and re.search(r"[A-Za-z]-$", line):
+                    merged.append(line[:-1] + nxt)
+                    i += 2
+                    continue
+            merged.append(line)
+            i += 1
+        return merged
+
+    def _is_continuation_fragment(self, line: str) -> bool:
+        """Heuristic: does this line look like it continues a previous bullet?"""
+        if not line:
+            return False
+        first = line[0]
+        if first.islower() or first in ",;:)]}":
+            return True
+        lowered = line.lower()
+        return lowered.startswith(("and ", "or ", "with ", "to ", "for ", "in ", "on "))
+
+    def _append_bullet_fragment(self, current: str, fragment: str) -> str:
+        """Append a line fragment to an in-progress bullet, handling hyphen joins."""
+        if not current:
+            return fragment
+        if current.endswith("-") and fragment and fragment[0].islower():
+            return current[:-1] + fragment
+        return f"{current} {fragment}".strip()
 
     def _extract_contact_info(self, lines: List[str]):
         """Extract name, email, phone, etc from header lines."""
@@ -190,7 +234,16 @@ class PDFResumeParser:
         date_pattern = r"((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[\w]*\.?\s*\d{4}|\d{4}|Present)"
 
         current_exp = None
-        bullet_points = []
+        bullet_points: List[str] = []
+        current_bullet: Optional[str] = None
+
+        def flush_bullet():
+            nonlocal current_bullet
+            if current_bullet:
+                cleaned = re.sub(r"\s+", " ", current_bullet).strip()
+                if cleaned:
+                    bullet_points.append(cleaned)
+            current_bullet = None
 
         for line in lines:
             # Check if line contains dates (likely a job header)
@@ -199,6 +252,7 @@ class PDFResumeParser:
             if dates and len(dates) >= 1:
                 # Save previous experience
                 if current_exp:
+                    flush_bullet()
                     current_exp["bullets"] = bullet_points
                     self.resume.experience.append(current_exp)
 
@@ -209,17 +263,39 @@ class PDFResumeParser:
                     "description": "",
                 }
                 bullet_points = []
+                current_bullet = None
             elif current_exp:
                 # Bullet point or company name
                 if line.startswith(("•", "-", "*", "○")):
-                    bullet_points.append(line.lstrip("•-*○ "))
+                    candidate = line.lstrip("•-*○ ").strip()
+                    if (
+                        current_bullet is not None
+                        and candidate
+                        and (self._is_continuation_fragment(candidate) or not re.search(r"[.!?]$", current_bullet))
+                    ):
+                        current_bullet = self._append_bullet_fragment(current_bullet, candidate)
+                    else:
+                        flush_bullet()
+                        current_bullet = candidate
                 elif not current_exp.get("organization"):
                     current_exp["organization"] = line
                 else:
-                    bullet_points.append(line)
+                    fragment = line.strip()
+                    if not fragment:
+                        continue
+
+                    if current_bullet is None:
+                        current_bullet = fragment
+                    else:
+                        if self._is_continuation_fragment(fragment) or not re.search(r"[.!?]$", current_bullet):
+                            current_bullet = self._append_bullet_fragment(current_bullet, fragment)
+                        else:
+                            flush_bullet()
+                            current_bullet = fragment
 
         # Save last experience
         if current_exp:
+            flush_bullet()
             current_exp["bullets"] = bullet_points
             current_exp["description"] = " ".join(bullet_points)
             self.resume.experience.append(current_exp)

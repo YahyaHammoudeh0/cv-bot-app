@@ -19,6 +19,7 @@ venv/
 data/browser_profile/
 data/output/
 data/tailored_cvs/
+data/latex_failed/
 data/uploads/
 data/*.db
 data/*.pdf

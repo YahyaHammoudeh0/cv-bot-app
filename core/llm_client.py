@@ -1,6 +1,8 @@
 """OpenRouter/DeepSeek LLM client wrapper."""
 
+import asyncio
 import json
+import time
 from typing import List, Dict, Any, Optional
 from openai import OpenAI, AsyncOpenAI
 
@@ -42,12 +44,24 @@ class LLMClient:
             default_headers=self.default_headers,
         )
 
+    @staticmethod
+    def _extract_content(response) -> str:
+        choices = getattr(response, "choices", None)
+        if not choices:
+            raise RuntimeError("LLM returned empty choices")
+        message = getattr(choices[0], "message", None)
+        content = getattr(message, "content", None) if message is not None else None
+        if not content:
+            raise RuntimeError("LLM returned empty content")
+        return content
+
     def chat(
         self,
         messages: List[Dict[str, str]],
         temperature: float = 0.7,
         max_tokens: int = 2000,
         json_mode: bool = False,
+        max_retries: int = 2,
     ) -> str:
         """
         Send chat completion request (synchronous).
@@ -71,8 +85,18 @@ class LLMClient:
         if json_mode:
             kwargs["response_format"] = {"type": "json_object"}
 
-        response = self.client.chat.completions.create(**kwargs)
-        return response.choices[0].message.content
+        last_exc: Optional[Exception] = None
+        for attempt in range(max_retries + 1):
+            try:
+                response = self.client.chat.completions.create(**kwargs)
+                return self._extract_content(response)
+            except Exception as exc:  # pylint: disable=broad-except
+                last_exc = exc
+                if attempt >= max_retries:
+                    raise
+                time.sleep(min(2 ** attempt, 8))
+
+        raise last_exc  # pragma: no cover
 
     async def chat_async(
         self,
@@ -80,6 +104,7 @@ class LLMClient:
         temperature: float = 0.7,
         max_tokens: int = 2000,
         json_mode: bool = False,
+        max_retries: int = 2,
     ) -> str:
         """
         Send chat completion request (asynchronous).
@@ -103,8 +128,18 @@ class LLMClient:
         if json_mode:
             kwargs["response_format"] = {"type": "json_object"}
 
-        response = await self.async_client.chat.completions.create(**kwargs)
-        return response.choices[0].message.content
+        last_exc: Optional[Exception] = None
+        for attempt in range(max_retries + 1):
+            try:
+                response = await self.async_client.chat.completions.create(**kwargs)
+                return self._extract_content(response)
+            except Exception as exc:  # pylint: disable=broad-except
+                last_exc = exc
+                if attempt >= max_retries:
+                    raise
+                await asyncio.sleep(min(2 ** attempt, 8))
+
+        raise last_exc  # pragma: no cover
 
     def analyze_job_eligibility(self, job_description: str) -> Dict[str, Any]:
         """

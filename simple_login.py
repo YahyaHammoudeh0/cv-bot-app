@@ -4,7 +4,7 @@ import asyncio
 from pathlib import Path
 from playwright.async_api import async_playwright
 
-PROFILE_DIR = Path("./data/browser_profile").absolute()
+from utils.browser_profile import get_profile_dir
 
 PLATFORM_URLS = {
     "linkedin": "https://www.linkedin.com/login",
@@ -23,16 +23,18 @@ async def login_to_platform(platform: str):
         print(f"Available: {', '.join(PLATFORM_URLS.keys())}")
         return
 
+    profile_dir = get_profile_dir(platform).absolute()
+
     print(f"\n=== Logging into {platform.upper()} ===")
-    print(f"Browser profile: {PROFILE_DIR}")
+    print(f"Browser profile: {profile_dir}")
 
     # Ensure profile directory exists
-    PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+    profile_dir.mkdir(parents=True, exist_ok=True)
 
     async with async_playwright() as p:
         # Launch persistent browser context using system Chrome
         context = await p.chromium.launch_persistent_context(
-            user_data_dir=str(PROFILE_DIR),
+            user_data_dir=str(profile_dir),
             headless=False,
             viewport={"width": 1280, "height": 800},
             channel="chrome",  # Use system Google Chrome
@@ -61,10 +63,11 @@ async def login_to_platform(platform: str):
 async def check_login(platform: str):
     """Check if logged into a platform."""
     print(f"\n=== Checking {platform.upper()} login status ===")
+    profile_dir = get_profile_dir(platform).absolute()
 
     async with async_playwright() as p:
         context = await p.chromium.launch_persistent_context(
-            user_data_dir=str(PROFILE_DIR),
+            user_data_dir=str(profile_dir),
             headless=False,
             viewport={"width": 1280, "height": 800},
             channel="chrome",  # Use system Google Chrome

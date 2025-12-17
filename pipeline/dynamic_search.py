@@ -3,14 +3,14 @@
 import asyncio
 import json
 import logging
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
 from .job_suggester import JobSuggester, JobTitleSuggestion
 from resume.latex_generator import compile_latex_to_pdf
-from database.models import init_db, get_session, Run, Job, RunJob, TailoredCV
+from database.models import init_db, get_session, Run, Job, RunJob, TailoredCV, RunSnapshot
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +63,7 @@ class DynamicSearchPipeline:
         tailor_cvs: bool = True,
         headless: bool = False,
         database_session = None,
+        platforms: Optional[List[str]] = None,
     ):
         self.max_pages = max_pages_per_query
         self.max_jobs = max_jobs_per_query
@@ -70,13 +71,16 @@ class DynamicSearchPipeline:
         self.tailor_cvs = tailor_cvs
         self.headless = headless
         self._session = database_session
-
+        self.platforms = platforms or ["linkedin"]
+        
         # Lazy-loaded components
         self._llm_client = None
         self._bouncer = None
         self._cover_letter_gen = None
         self._original_latex = None
         self._run_id = None
+        self._progress_callback: Optional[Callable[[str, str, float], None]] = None
+        self._cancel_event = None
 
     @property
     def llm_client(self):
@@ -101,12 +105,97 @@ class DynamicSearchPipeline:
             self._session = get_session()
         return self._session
 
+    def _report_progress(self, stage: str, message: str, progress: float):
+        """Send progress updates back to caller if callback supplied."""
+        if not self._progress_callback:
+            return
+        try:
+            self._progress_callback(stage, message, float(max(0.0, min(1.0, progress))))
+        except Exception as exc:
+            logger.debug(f"Progress callback failed: {exc}")
+
+    def _ensure_not_cancelled(self):
+        """Raise if a cancellation event was triggered."""
+        if self._cancel_event and getattr(self._cancel_event, "is_set", lambda: False)():
+            logger.info("[Pipeline] Cancellation requested - aborting run")
+            raise asyncio.CancelledError("Pipeline cancelled")
+
+    def _save_run_snapshot(
+        self,
+        resume_path: str,
+        location: str,
+        search_queries: List[str],
+        parsed_resume: Dict[str, Any],
+        suggested_titles: List[JobTitleSuggestion],
+        all_jobs_count: int,
+        eligible_jobs: List[JobMatch],
+        rejected_count: int,
+        duration_seconds: float,
+    ) -> None:
+        """Persist a snapshot so the UI can restore the run later."""
+        if not self._run_id:
+            return
+
+        snapshot = {
+            "version": 1,
+            "run_id": self._run_id,
+            "resume_path": resume_path,
+            "resume_name": Path(resume_path).stem,
+            "location": location,
+            "selected_titles": list(search_queries),
+            "parsed_resume": parsed_resume,
+            "suggested_titles": [
+                {
+                    "title": t.title,
+                    "relevance_score": float(t.relevance_score),
+                    "matching_skills": list(t.matching_skills),
+                    "reason": t.reason,
+                }
+                for t in suggested_titles
+            ],
+            "result": {
+                "total_jobs_found": int(all_jobs_count),
+                "rejected_count": int(rejected_count),
+                "search_duration_seconds": float(duration_seconds),
+                "eligible_jobs": [
+                    {
+                        "job_id": j.job_id,
+                        "title": j.title,
+                        "company": j.company,
+                        "location": j.location,
+                        "url": j.url,
+                        "description": j.description,
+                        "easy_apply": bool(j.easy_apply),
+                        "match_score": float(j.match_score),
+                        "match_reason": j.match_reason,
+                        "search_query": j.search_query,
+                        "cover_letter": j.cover_letter,
+                        "tailored_cv_path": j.tailored_cv_path,
+                    }
+                    for j in eligible_jobs
+                ],
+            },
+        }
+
+        try:
+            existing = self.session.query(RunSnapshot).filter(RunSnapshot.run_id == self._run_id).first()
+            if existing:
+                existing.snapshot_json = json.dumps(snapshot)
+            else:
+                self.session.add(RunSnapshot(run_id=self._run_id, snapshot_json=json.dumps(snapshot)))
+            self.session.commit()
+        except Exception as exc:
+            self.session.rollback()
+            logger.warning(f"Failed to save run snapshot: {exc}")
+
     async def run(
         self,
         resume_path: str,
         location: str = "Remote",
         custom_titles: Optional[List[str]] = None,
         max_titles: int = 5,
+        progress_callback: Optional[Callable[[str, str, float], None]] = None,
+        cancel_event = None,
     ) -> PipelineResult:
         """
         Run the full pipeline.
@@ -121,88 +210,124 @@ class DynamicSearchPipeline:
             PipelineResult with all matched jobs
         """
         start_time = datetime.utcnow()
+        self._progress_callback = progress_callback
+        self._cancel_event = cancel_event
+        self._report_progress("init", "Preparing pipeline run", 0.02)
+        self._ensure_not_cancelled()
 
-        # Create run record
-        self._run = Run(
-            resume_name=Path(resume_path).stem,
-            location=location,
-            search_queries=json.dumps(custom_titles or []),
-            status="running",
-            created_at=datetime.utcnow(),
-        )
-        self.session.add(self._run)
-        self.session.commit()
-        self._run_id = self._run.id
-        logger.info(f"[Pipeline] Created run record: {self._run.id}")
-
-        # Step 1: Parse resume
-        logger.info(f"[Pipeline] Parsing resume: {resume_path}")
-        parsed_resume = self._parse_resume(resume_path)
-        logger.info(f"[Pipeline] Resume parsed for: {parsed_resume.get('name', 'Unknown')}")
-
-        # Step 2: Get job title suggestions (or use custom)
-        if custom_titles:
-            suggested_titles = [
-                JobTitleSuggestion(t, 1.0, [], "User specified")
-                for t in custom_titles
-            ]
-            search_queries = custom_titles
-        else:
-            logger.info("[Pipeline] Suggesting job titles from CV...")
-            suggester = JobSuggester(self.llm_client)
-            suggested_titles = await suggester.suggest_from_resume_async(
-                parsed_resume, max_suggestions=max_titles
+        try:
+            # Create run record
+            self._run = Run(
+                resume_name=Path(resume_path).stem,
+                location=location,
+                search_queries=json.dumps(custom_titles or []),
+                status="running",
+                created_at=datetime.utcnow(),
             )
-            logger.info(f"[Pipeline] Suggested {len(suggested_titles)} job titles")
-            search_queries = [s.title for s in suggested_titles]
-
-        # Update run with actual search queries
-        self._run.search_queries = json.dumps(search_queries[:max_titles])
-        self.session.commit()
-
-        # Step 3: Search LinkedIn with all titles in parallel
-        search_queries = [s.title for s in suggested_titles[:max_titles]]
-        logger.info(f"[Pipeline] Searching LinkedIn for: {search_queries}")
-
-        all_jobs = await self._parallel_search(search_queries, location)
-        logger.info(f"[Pipeline] Found {len(all_jobs)} total jobs")
-
-        # Step 4: Filter with bouncer (CV fit + visa)
-        logger.info("[Pipeline] Analyzing jobs with bouncer...")
-        eligible_jobs, rejected_count = await self._filter_jobs(all_jobs, parsed_resume)
-        logger.info(f"[Pipeline] {len(eligible_jobs)} eligible, {rejected_count} rejected")
-
-        # Step 5: Generate cover letters for eligible jobs
-        if self.generate_cover_letters and eligible_jobs:
-            logger.info(f"[Pipeline] Generating cover letters for {len(eligible_jobs)} jobs...")
-            await self._generate_cover_letters(eligible_jobs, parsed_resume)
-
-        # Step 6: Tailor CVs for eligible jobs
-        if self.tailor_cvs and eligible_jobs and self._original_latex:
-            logger.info(f"[Pipeline] Tailoring CVs for {len(eligible_jobs)} jobs...")
-            await self._tailor_cvs(eligible_jobs, parsed_resume)
-
-        duration = (datetime.utcnow() - start_time).total_seconds()
-
-        # Update run record with final results
-        if self._run:
-            self._run.total_jobs_found = len(all_jobs)
-            self._run.eligible_jobs_count = len(eligible_jobs)
-            self._run.rejected_count = rejected_count
-            self._run.search_duration_seconds = duration
-            self._run.status = "completed"
-            self._run.completed_at = datetime.utcnow()
+            self.session.add(self._run)
             self.session.commit()
-            logger.info(f"[Pipeline] Updated run record {self._run.id} with results")
+            self._run_id = self._run.id
+            logger.info(f"[Pipeline] Created run record: {self._run.id}")
+            self._report_progress("init", "Run record created", 0.05)
 
-        return PipelineResult(
-            resume_name=parsed_resume.get("name", "Unknown"),
-            suggested_titles=suggested_titles,
-            total_jobs_found=len(all_jobs),
-            eligible_jobs=eligible_jobs,
-            rejected_count=rejected_count,
-            search_duration_seconds=duration,
-        )
+            # Step 1: Parse resume
+            logger.info(f"[Pipeline] Parsing resume: {resume_path}")
+            parsed_resume = self._parse_resume(resume_path)
+            logger.info(f"[Pipeline] Resume parsed for: {parsed_resume.get('name', 'Unknown')}")
+            self._report_progress("parse_resume", f"Resume parsed for {parsed_resume.get('name', 'Unknown')}", 0.15)
+            self._ensure_not_cancelled()
+
+            # Step 2: Get job title suggestions (or use custom)
+            if custom_titles:
+                suggested_titles = [
+                    JobTitleSuggestion(t, 1.0, [], "User specified")
+                    for t in custom_titles
+                ]
+                search_queries = custom_titles
+            else:
+                logger.info("[Pipeline] Suggesting job titles from CV...")
+                self._report_progress("job_suggestions", "Generating job title suggestions...", 0.2)
+                suggester = JobSuggester(self.llm_client)
+                suggested_titles = await suggester.suggest_from_resume_async(
+                    parsed_resume, max_suggestions=max_titles
+                )
+                logger.info(f"[Pipeline] Suggested {len(suggested_titles)} job titles")
+                search_queries = [s.title for s in suggested_titles]
+                self._report_progress("job_suggestions", f"Prepared {len(suggested_titles)} search titles", 0.3)
+
+            # Update run with actual search queries
+            self._run.search_queries = json.dumps(search_queries[:max_titles])
+            self.session.commit()
+
+            # Step 3: Search LinkedIn with all titles in parallel
+            search_queries = [s.title for s in suggested_titles[:max_titles]]
+            logger.info(f"[Pipeline] Searching LinkedIn for: {search_queries}")
+            self._report_progress("search", "Starting LinkedIn searches...", 0.35)
+
+            all_jobs = await self._parallel_search(search_queries, location)
+            logger.info(f"[Pipeline] Found {len(all_jobs)} total jobs")
+            self._report_progress("search", f"Collected {len(all_jobs)} jobs", 0.6)
+            self._ensure_not_cancelled()
+
+            # Step 4: Filter with bouncer (CV fit + visa)
+            logger.info("[Pipeline] Analyzing jobs with bouncer...")
+            self._report_progress("filter", "Analyzing jobs with eligibility model...", 0.7)
+            eligible_jobs, rejected_count = await self._filter_jobs(all_jobs, parsed_resume)
+            logger.info(f"[Pipeline] {len(eligible_jobs)} eligible, {rejected_count} rejected")
+            self._report_progress("filter", f"{len(eligible_jobs)} jobs passed filters", 0.8)
+            self._ensure_not_cancelled()
+
+            # Step 5: Generate cover letters for eligible jobs
+            if self.generate_cover_letters and eligible_jobs:
+                logger.info(f"[Pipeline] Generating cover letters for {len(eligible_jobs)} jobs...")
+                self._report_progress("cover_letters", "Generating cover letters...", 0.85)
+                await self._generate_cover_letters(eligible_jobs, parsed_resume)
+
+            # Step 6: Tailor CVs for eligible jobs
+            if self.tailor_cvs and eligible_jobs and self._original_latex:
+                logger.info(f"[Pipeline] Tailoring CVs for {len(eligible_jobs)} jobs...")
+                self._report_progress("tailor", "Tailoring CVs...", 0.92)
+                await self._tailor_cvs(eligible_jobs, parsed_resume)
+
+            duration = (datetime.utcnow() - start_time).total_seconds()
+
+            # Update run record with final results
+            if self._run:
+                self._run.total_jobs_found = len(all_jobs)
+                self._run.eligible_jobs_count = len(eligible_jobs)
+                self._run.rejected_count = rejected_count
+                self._run.search_duration_seconds = duration
+                self._run.status = "completed"
+                self._run.completed_at = datetime.utcnow()
+                self.session.commit()
+                logger.info(f"[Pipeline] Updated run record {self._run.id} with results")
+
+            result = PipelineResult(
+                resume_name=parsed_resume.get("name", "Unknown"),
+                suggested_titles=suggested_titles,
+                total_jobs_found=len(all_jobs),
+                eligible_jobs=eligible_jobs,
+                rejected_count=rejected_count,
+                search_duration_seconds=duration,
+            )
+
+            self._save_run_snapshot(
+                resume_path=resume_path,
+                location=location,
+                search_queries=search_queries,
+                parsed_resume=parsed_resume,
+                suggested_titles=suggested_titles,
+                all_jobs_count=len(all_jobs),
+                eligible_jobs=eligible_jobs,
+                rejected_count=rejected_count,
+                duration_seconds=duration,
+            )
+
+            self._report_progress("completed", "Search completed", 1.0)
+            return result
+        finally:
+            self._progress_callback = None
+            self._cancel_event = None
 
     def _parse_resume(self, resume_path: str) -> Dict[str, Any]:
         """Parse resume file and store original LaTeX if available."""
@@ -239,7 +364,7 @@ class DynamicSearchPipeline:
         else:
             # Create new job record
             job = Job(
-                platform="linkedin",
+                platform=job_data.get("platform", "linkedin"),
                 platform_job_id=job_data.get("id", ""),
                 url=job_data.get("url", ""),
                 title=job_data.get("title", ""),
@@ -282,59 +407,120 @@ class DynamicSearchPipeline:
         queries: List[str],
         location: str,
     ) -> List[Dict[str, Any]]:
-        """Search LinkedIn with multiple queries using the working LinkedInFastScraper."""
+        """Search selected platforms with multiple queries."""
         import random
         from platforms.linkedin_fast import LinkedInFastScraper
+        from config.platforms import get_platform_config
 
-        scraper = LinkedInFastScraper(headless=self.headless)
-        all_jobs = []
-        seen_ids = set()
+        selected_platforms = [p.lower() for p in (self.platforms or ["linkedin"])]
 
-        try:
-            await scraper.start()
+        all_jobs: List[Dict[str, Any]] = []
+        seen_urls: set[str] = set()
 
-            # Search each query sequentially using the working search_jobs method
-            for i, query in enumerate(queries):
-                # Rate limit protection: wait 20-40 seconds between searches
-                if i > 0:
-                    delay = random.uniform(20, 40)
-                    logger.info(f"[Pipeline] Waiting {delay:.0f}s before next search (rate limit protection)...")
-                    await asyncio.sleep(delay)
+        total_queries = max(len(queries), 1)
 
-                logger.info(f"[Pipeline] Searching ({i+1}/{len(queries)}): {query}")
+        async def search_linkedin() -> List[Dict[str, Any]]:
+            scraper = LinkedInFastScraper(headless=self.headless)
+            jobs_out: List[Dict[str, Any]] = []
+            try:
+                await scraper.start()
+                for i, query in enumerate(queries):
+                    self._ensure_not_cancelled()
+                    if i > 0:
+                        delay = random.uniform(20, 40)
+                        logger.info(f"[Pipeline] Waiting {delay:.0f}s before next LinkedIn search (rate limit)...")
+                        await asyncio.sleep(delay)
 
-                # Use the existing, working search_jobs method with retry
-                jobs = []
-                for attempt in range(3):
-                    try:
-                        jobs = await scraper.search_jobs(
-                            query=query,
-                            location=location,
-                            max_jobs=self.max_jobs // len(queries),  # Split max_jobs across queries
-                            max_pages=self.max_pages,
-                            get_details=True,
-                        )
-                        if jobs:  # Success
+                    self._report_progress(
+                        "search",
+                        f"LinkedIn: '{query}' ({i+1}/{len(queries)})",
+                        0.35 + (i / total_queries) * 0.2,
+                    )
+
+                    jobs = []
+                    for attempt in range(3):
+                        try:
+                            jobs = await scraper.search_jobs(
+                                query=query,
+                                location=location,
+                                max_jobs=self.max_jobs // max(len(queries), 1),
+                                max_pages=self.max_pages,
+                                get_details=True,
+                            )
                             break
-                    except Exception as e:
-                        logger.warning(f"[Pipeline] Search attempt {attempt + 1} failed: {e}")
-                        if attempt < 2:
-                            wait_time = 30 * (attempt + 1)  # 30s, 60s backoff
-                            logger.info(f"[Pipeline] Waiting {wait_time}s before retry...")
-                            await asyncio.sleep(wait_time)
+                        except Exception as e:
+                            logger.warning(f"[Pipeline] LinkedIn search attempt {attempt + 1} failed: {e}")
+                            if attempt < 2:
+                                wait_time = 30 * (attempt + 1)
+                                await asyncio.sleep(wait_time)
 
-                # Add search_query field and deduplicate
-                for job in jobs:
-                    if job['id'] not in seen_ids:
-                        seen_ids.add(job['id'])
-                        job['search_query'] = query
-                        all_jobs.append(job)
+                    for job in jobs:
+                        job["platform"] = "linkedin"
+                        job_id = job.get("id", "")
+                        job["id"] = f"linkedin_{job_id}" if job_id and not str(job_id).startswith("linkedin_") else job_id
+                        job["search_query"] = query
+                        jobs_out.append(job)
+            finally:
+                await scraper.stop()
 
-                logger.info(f"[Pipeline] {query}: {len(jobs)} jobs found, {len(all_jobs)} total")
+            return jobs_out
 
-        finally:
-            await scraper.stop()
+        async def search_indeed() -> List[Dict[str, Any]]:
+            from platforms.indeed_fast import IndeedFastScraper
 
+            cfg = get_platform_config("indeed")
+            scraper = IndeedFastScraper(headless=self.headless, base_url=cfg.base_url)
+            jobs_out: List[Dict[str, Any]] = []
+            try:
+                await scraper.start()
+                for i, query in enumerate(queries):
+                    self._ensure_not_cancelled()
+                    if i > 0:
+                        delay = random.uniform(8, 15)
+                        logger.info(f"[Pipeline] Waiting {delay:.0f}s before next Indeed search...")
+                        await asyncio.sleep(delay)
+
+                    self._report_progress(
+                        "search",
+                        f"Indeed: '{query}' ({i+1}/{len(queries)})",
+                        0.55 + (i / total_queries) * 0.2,
+                    )
+
+                    jobs = await scraper.search_jobs(
+                        query=query,
+                        location=location,
+                        max_jobs=self.max_jobs // max(len(queries), 1),
+                        max_pages=min(self.max_pages, 3),
+                        get_details=True,
+                    )
+                    for job in jobs:
+                        job["platform"] = "indeed"
+                        job["search_query"] = query
+                        jobs_out.append(job)
+            finally:
+                await scraper.stop()
+
+            return jobs_out
+
+        tasks = []
+        if "linkedin" in selected_platforms:
+            tasks.append(search_linkedin())
+        if "indeed" in selected_platforms:
+            tasks.append(search_indeed())
+
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        for res in results:
+            if isinstance(res, Exception):
+                logger.warning(f"[Pipeline] Platform search failed: {res}")
+                continue
+            for job in res:
+                url = job.get("url", "")
+                if not url or url in seen_urls:
+                    continue
+                seen_urls.add(url)
+                all_jobs.append(job)
+
+        self._report_progress("search", f"Search complete ({len(all_jobs)} unique jobs)", 0.6)
         return all_jobs
 
     async def _filter_jobs(
@@ -450,8 +636,9 @@ class DynamicSearchPipeline:
                 # Save tailored CV record to database
                 try:
                     # Find the job database record
+                    platform = "indeed" if str(job.job_id).startswith("indeed_") else "linkedin"
                     db_job = self.session.query(Job).filter(
-                        Job.platform == "linkedin",
+                        Job.platform == platform,
                         Job.platform_job_id == job.job_id
                     ).first()
                     if db_job and self._run_id:
@@ -520,10 +707,18 @@ async def run_pipeline(
     resume_path: str,
     location: str = "Remote",
     titles: Optional[List[str]] = None,
+    progress_callback: Optional[Callable[[str, str, float], None]] = None,
+    cancel_event = None,
 ) -> PipelineResult:
     """Convenience function to run the pipeline."""
     pipeline = DynamicSearchPipeline()
-    return await pipeline.run(resume_path, location, custom_titles=titles)
+    return await pipeline.run(
+        resume_path,
+        location,
+        custom_titles=titles,
+        progress_callback=progress_callback,
+        cancel_event=cancel_event,
+    )
 
 
 # CLI test

@@ -10,8 +10,10 @@ from playwright.async_api import async_playwright, Page, BrowserContext
 
 logger = logging.getLogger(__name__)
 
+from utils.browser_profile import get_profile_dir
+
 # Browser profile for session persistence
-PROFILE_DIR = Path("./data/browser_profile").absolute()
+PROFILE_DIR = get_profile_dir("linkedin").absolute()
 
 
 class LinkedInFastScraper:

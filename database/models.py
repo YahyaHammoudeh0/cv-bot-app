@@ -215,6 +215,22 @@ class TailoredCV(Base):
         return f"<TailoredCV(id={self.id}, path='{self.file_path}')>"
 
 
+class RunSnapshot(Base):
+    """Persist a full UI/pipeline snapshot for a run (chat-like history)."""
+
+    __tablename__ = "run_snapshots"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    run_id = Column(Integer, ForeignKey("runs.id"), nullable=False, unique=True, index=True)
+    snapshot_json = Column(Text, nullable=False)  # JSON blob of state + results
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    run = relationship("Run")
+
+    def __repr__(self):
+        return f"<RunSnapshot(run_id={self.run_id})>"
+
+
 class UserProfile(Base):
     """User profile for application automation."""
 

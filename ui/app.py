@@ -3,13 +3,17 @@
 import streamlit as st
 import asyncio
 import sys
+import threading
+import queue
+import time
+import uuid
 from pathlib import Path
 
 # Add project root to path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 # Database imports
-from database.models import init_db, get_session, Run, Job, TailoredCV, UserProfile, WorkAuthorization, LearnedAnswer
+from database.models import init_db, get_session, Run, Job, TailoredCV, RunSnapshot, UserProfile, WorkAuthorization, LearnedAnswer
 from config.settings import settings
 import hashlib
 
@@ -60,13 +64,98 @@ if "show_profile" not in st.session_state:
     st.session_state.show_profile = False
 if "user_profile_id" not in st.session_state:
     st.session_state.user_profile_id = None
+if "search_task" not in st.session_state:
+    st.session_state.search_task = None
+if "search_error" not in st.session_state:
+    st.session_state.search_error = None
 
 
 def check_linkedin_session():
     """Check if LinkedIn session exists."""
-    profile_dir = Path("data/browser_profile/Default")
+    from utils.browser_profile import get_profile_dir
+    profile_dir = get_profile_dir("linkedin") / "Default"
     cookies_file = profile_dir / "Cookies"
     return cookies_file.exists()
+
+def check_indeed_session():
+    """Best-effort check if an Indeed session may exist (same browser profile)."""
+    from utils.browser_profile import get_profile_dir
+    profile_dir = get_profile_dir("indeed") / "Default"
+    cookies_file = profile_dir / "Cookies"
+    return cookies_file.exists()
+
+def _open_manual_browser_login(url: str) -> None:
+    """
+    Open a real browser (not Playwright-driven) using the same persistent profile.
+
+    This reduces the chance of Cloudflare blocking the login flow.
+    """
+    import subprocess
+
+    profile_dir = Path("data/browser_profile").absolute()
+    profile_dir.mkdir(parents=True, exist_ok=True)
+
+    chrome = None
+    for candidate in ["google-chrome", "chromium", "chromium-browser"]:
+        if subprocess.call(["bash", "-lc", f"command -v {candidate} >/dev/null 2>&1"]) == 0:
+            chrome = candidate
+            break
+
+    if chrome:
+        subprocess.Popen(
+            [
+                chrome,
+                f"--user-data-dir={profile_dir}",
+                "--profile-directory=Default",
+                "--new-window",
+                url,
+            ]
+        )
+        return
+
+    subprocess.Popen(["xdg-open", url])
+
+def _open_manual_browser_login_for_platform(platform: str, url: str) -> None:
+    """Open Chrome with the platform's dedicated profile."""
+    import subprocess
+    from utils.browser_profile import get_profile_dir
+
+    profile_dir = get_profile_dir(platform).absolute()
+    profile_dir.mkdir(parents=True, exist_ok=True)
+
+    chrome = None
+    for candidate in ["google-chrome", "chromium", "chromium-browser"]:
+        if subprocess.call(["bash", "-lc", f"command -v {candidate} >/dev/null 2>&1"]) == 0:
+            chrome = candidate
+            break
+
+    if chrome:
+        subprocess.Popen(
+            [
+                chrome,
+                f"--user-data-dir={profile_dir}",
+                "--profile-directory=Default",
+                "--new-window",
+                url,
+            ]
+        )
+        return
+
+    subprocess.Popen(["xdg-open", url])
+
+def _platform_from_job(job_id: str, url: str) -> str:
+    if job_id:
+        job_id = str(job_id)
+        if job_id.startswith("indeed_"):
+            return "indeed"
+        if job_id.startswith("linkedin_"):
+            return "linkedin"
+    url = url or ""
+    if "indeed." in url:
+        return "indeed"
+    if "linkedin.com" in url:
+        return "linkedin"
+    return "unknown"
 
 
 def parse_resume(file_content: bytes, filename: str) -> dict:
@@ -104,6 +193,78 @@ def parse_resume(file_content: bytes, filename: str) -> dict:
     else:
         raise ValueError("Unsupported format. Use .pdf, .tex, or .json")
 
+def _save_uploaded_pdf(uploaded, target_path: Path) -> str:
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(target_path, "wb") as f:
+        f.write(uploaded.getbuffer())
+    return str(target_path)
+
+def _get_applicant_data_from_db_or_settings() -> dict:
+    """Get applicant data for form filling (best-effort)."""
+    try:
+        session = get_session()
+        profile = session.query(UserProfile).order_by(UserProfile.updated_at.desc()).first()
+        session.close()
+        if profile and (profile.email or profile.phone or profile.name):
+            return {
+                "name": profile.name or "",
+                "email": profile.email or "",
+                "phone": profile.phone or "",
+                "linkedin": profile.linkedin_url or "",
+                "address": profile.address or "",
+            }
+    except Exception:
+        pass
+
+    try:
+        return settings.applicant_data
+    except Exception:
+        return {}
+
+
+def _result_from_snapshot(snapshot: dict):
+    """Reconstruct PipelineResult/JobMatch from a stored snapshot blob."""
+    from pipeline.dynamic_search import PipelineResult, JobMatch
+    from pipeline.job_suggester import JobTitleSuggestion
+
+    suggested_titles = [
+        JobTitleSuggestion(
+            title=item.get("title", ""),
+            relevance_score=float(item.get("relevance_score", 0.0)),
+            matching_skills=list(item.get("matching_skills", [])),
+            reason=item.get("reason", ""),
+        )
+        for item in snapshot.get("suggested_titles", []) or []
+    ]
+
+    result = snapshot.get("result", {}) or {}
+    eligible_jobs = [
+        JobMatch(
+            job_id=item.get("job_id", ""),
+            title=item.get("title", ""),
+            company=item.get("company", ""),
+            location=item.get("location", ""),
+            url=item.get("url", ""),
+            description=item.get("description", ""),
+            easy_apply=bool(item.get("easy_apply", False)),
+            match_score=float(item.get("match_score", 0.0)),
+            match_reason=item.get("match_reason", ""),
+            search_query=item.get("search_query", ""),
+            cover_letter=item.get("cover_letter"),
+            tailored_cv_path=item.get("tailored_cv_path"),
+        )
+        for item in result.get("eligible_jobs", []) or []
+    ]
+
+    return PipelineResult(
+        resume_name=snapshot.get("parsed_resume", {}).get("name", snapshot.get("resume_name", "Unknown")),
+        suggested_titles=suggested_titles,
+        total_jobs_found=int(result.get("total_jobs_found", 0)),
+        eligible_jobs=eligible_jobs,
+        rejected_count=int(result.get("rejected_count", 0)),
+        search_duration_seconds=float(result.get("search_duration_seconds", 0.0)),
+    )
+
 
 def get_job_suggestions(parsed_resume: dict) -> list:
     """Get job title suggestions from resume."""
@@ -115,7 +276,14 @@ def get_job_suggestions(parsed_resume: dict) -> list:
     return suggester.suggest_from_resume(parsed_resume, max_suggestions=8)
 
 
-async def run_search(resume_path: str, titles: list, location: str):
+async def run_search(
+    resume_path: str,
+    titles: list,
+    location: str,
+    platforms: list,
+    progress_callback=None,
+    cancel_event=None,
+):
     """Run the search pipeline."""
     from pipeline.dynamic_search import DynamicSearchPipeline
 
@@ -123,6 +291,7 @@ async def run_search(resume_path: str, titles: list, location: str):
         max_pages_per_query=3,  # 3 pages = ~75 jobs per search query (conservative to avoid rate limit)
         generate_cover_letters=True,
         tailor_cvs=True,
+        platforms=platforms or ["linkedin"],
     )
 
     return await pipeline.run(
@@ -130,9 +299,141 @@ async def run_search(resume_path: str, titles: list, location: str):
         location=location,
         custom_titles=titles,
         max_titles=len(titles),
+        progress_callback=progress_callback,
+        cancel_event=cancel_event,
     )
 
 
+def start_background_search(resume_path: str, titles: list, location: str, platforms: list):
+    """Kick off the async search pipeline in a background thread."""
+    if st.session_state.get("search_task") and st.session_state.search_task.get("status") in {"running", "queued", "cancelling"}:
+        return
+
+    progress_queue: queue.Queue = queue.Queue()
+    cancel_event = threading.Event()
+    task_id = str(uuid.uuid4())
+
+    task = {
+        "id": task_id,
+        "status": "queued",
+        "progress": 0.02,
+        "message": "Queued search...",
+        "queue": progress_queue,
+        "log": [],
+        "started_at": time.time(),
+        "cancel_event": cancel_event,
+        "platforms": platforms,
+    }
+    st.session_state.search_task = task
+    st.session_state.search_error = None
+
+    def progress_callback(stage: str, message: str, progress_value: float):
+        progress_queue.put({
+            "type": "progress",
+            "stage": stage,
+            "message": message,
+            "progress": float(progress_value),
+            "timestamp": time.time(),
+        })
+
+    def worker():
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        try:
+            result = loop.run_until_complete(
+                run_search(
+                    resume_path,
+                    titles,
+                    location,
+                    platforms,
+                    progress_callback=progress_callback,
+                    cancel_event=cancel_event,
+                )
+            )
+            progress_queue.put({
+                "type": "result",
+                "result": result,
+                "timestamp": time.time(),
+            })
+        except asyncio.CancelledError:
+            progress_queue.put({"type": "cancelled", "timestamp": time.time()})
+        except Exception as exc:  # pylint: disable=broad-except
+            progress_queue.put({
+                "type": "error",
+                "error": str(exc),
+                "timestamp": time.time(),
+            })
+        finally:
+            loop.close()
+
+    thread = threading.Thread(target=worker, name=f"search-{task_id[:6]}", daemon=True)
+    thread.start()
+    task["thread"] = thread
+
+
+def process_search_updates():
+    """Drain progress queue and sync status into session state."""
+    task = st.session_state.get("search_task")
+    if not task:
+        return
+
+    progress_queue: queue.Queue = task.get("queue")
+    if not progress_queue:
+        return
+
+    while True:
+        try:
+            update = progress_queue.get_nowait()
+        except queue.Empty:
+            break
+
+        update_type = update.get("type")
+        if update_type == "progress":
+            task["status"] = "running"
+            task["progress"] = update.get("progress", task.get("progress", 0.0))
+            task["message"] = update.get("message", task.get("message", ""))
+            task["last_update"] = update.get("timestamp", time.time())
+            task.setdefault("log", []).append({
+                "timestamp": update.get("timestamp", time.time()),
+                "stage": update.get("stage"),
+                "message": task["message"],
+                "progress": task["progress"],
+            })
+        elif update_type == "result":
+            st.session_state.search_results = update.get("result")
+            st.session_state.search_task = None
+            st.session_state.search_error = None
+            st.session_state.step = 4
+            st.rerun()
+            return
+        elif update_type == "error":
+            task["status"] = "error"
+            task["error"] = update.get("error", "Search failed")
+            st.session_state.search_error = task["error"]
+        elif update_type == "cancelled":
+            task["status"] = "cancelled"
+            st.session_state.search_error = "Search cancelled"
+
+
+def cancel_current_search():
+    """Signal the background worker to cancel."""
+    task = st.session_state.get("search_task")
+    if not task:
+        return
+    cancel_event = task.get("cancel_event")
+    if cancel_event and not cancel_event.is_set():
+        cancel_event.set()
+        task["status"] = "cancelling"
+        task.setdefault("log", []).append({
+            "timestamp": time.time(),
+            "stage": "cancel",
+            "message": "Cancellation requested",
+            "progress": task.get("progress", 0.0),
+        })
+
+
+# Keep background task status in sync each rerun
+process_search_updates()
 def show_file_based_history():
     """Fallback history view showing tailored CV files."""
     tailored_dir = Path("data/tailored_cvs")
@@ -286,26 +587,44 @@ elif st.session_state.step == 2:
 
     # Check LinkedIn session
     linkedin_ok = check_linkedin_session()
+    indeed_ok = check_indeed_session()
 
-    if not linkedin_ok:
-        st.warning("LinkedIn session not found. Please login first.")
+    st.subheader("Platforms")
+    platforms = st.multiselect(
+        "Select platforms to search",
+        options=["LinkedIn", "Indeed"],
+        default=["LinkedIn"],
+        help="LinkedIn is fastest; Indeed uses Playwright two-pane scraping.",
+    )
+    selected_platforms = [p.lower() for p in platforms]
+    st.session_state.selected_platforms = selected_platforms
+
+    colp1, colp2 = st.columns(2)
+    with colp1:
+        if linkedin_ok:
+            st.success("LinkedIn: session profile present")
+        else:
+            st.warning("LinkedIn: not logged in")
         if st.button("Open LinkedIn Login"):
             import subprocess
-            subprocess.Popen([
-                sys.executable,
-                str(Path(__file__).parent.parent / "simple_login.py"),
-                "linkedin"
-            ])
-            st.info("A browser window will open. Please login to LinkedIn and close the window when done.")
+            subprocess.Popen([sys.executable, str(Path(__file__).parent.parent / "simple_login.py"), "linkedin"])
+            st.info("A browser window will open. Please login and close the window when done.")
 
-        if st.button("Check Login Status"):
-            if check_linkedin_session():
-                st.session_state.linkedin_logged_in = True
-                st.success("LinkedIn session found!")
-                st.rerun()
-    else:
-        st.success("LinkedIn session active")
-        st.session_state.linkedin_logged_in = True
+    with colp2:
+        if indeed_ok:
+            st.success("Indeed: session profile present")
+        else:
+            st.warning("Indeed: not logged in")
+        if st.button("Open Indeed Login"):
+            _open_manual_browser_login_for_platform("indeed", "https://secure.indeed.com/account/login")
+            st.info("A browser window will open. Please login and close the window when done.")
+
+    linkedin_required = "linkedin" in selected_platforms
+    indeed_required = "indeed" in selected_platforms
+    linkedin_ready = (not linkedin_required) or linkedin_ok
+    indeed_ready = (not indeed_required) or indeed_ok
+    platforms_ready = linkedin_ready and indeed_ready
+    st.session_state.linkedin_logged_in = linkedin_ok
 
     st.divider()
 
@@ -351,8 +670,19 @@ elif st.session_state.step == 2:
             st.session_state.step = 1
             st.rerun()
     with col2:
-        if st.button("Start Search →", type="primary", disabled=not selected or not linkedin_ok):
+        search_disabled = (not selected) or (not platforms_ready) or (
+            st.session_state.search_task is not None
+            and st.session_state.search_task.get("status") in {"running", "queued", "cancelling"}
+        )
+        if st.button("Start Search →", type="primary", disabled=search_disabled):
             st.session_state.step = 3
+            st.session_state.search_results = None
+            start_background_search(
+                st.session_state.resume_path,
+                selected,
+                st.session_state.location,
+                st.session_state.get("selected_platforms", ["linkedin"]),
+            )
             st.rerun()
 
 # Step 3: Search in Progress
@@ -362,41 +692,57 @@ elif st.session_state.step == 3:
     st.info(f"Searching for: {', '.join(st.session_state.selected_titles)}")
     st.info(f"Location: {st.session_state.location}")
 
-    progress_bar = st.progress(0)
-    status_text = st.empty()
+    task = st.session_state.get("search_task")
 
-    # Run the search
-    status_text.text("Starting search...")
-    progress_bar.progress(10)
-
-    try:
-        result = asyncio.run(run_search(
-            st.session_state.resume_path,
-            st.session_state.selected_titles,
-            st.session_state.location,
-        ))
-
-        progress_bar.progress(90)
-        status_text.text("Generating tailored CVs and PDFs...")
-
-        import time
-        time.sleep(1)  # Brief pause for visual feedback
-
-        progress_bar.progress(100)
-        status_text.text(f"Done! Found {result.total_jobs_found} jobs, {len(result.eligible_jobs)} eligible")
-
-        time.sleep(1.5)  # Let user see the results summary
-
-        st.session_state.search_results = result
-        st.session_state.step = 4
-        st.rerun()
-
-    except Exception as e:
-        st.error(f"Search failed: {e}")
-        if st.button("Try Again"):
-            st.rerun()
+    if not task:
+        st.warning("No active search found. Start a new search from the previous step.")
         if st.button("← Back to Title Selection"):
             st.session_state.step = 2
+            st.rerun()
+    else:
+        progress_value = float(task.get("progress", 0.05))
+        progress_value = max(0.0, min(1.0, progress_value))
+        progress_text = task.get("message", "Preparing search...")
+        status_label = task.get("status", "queued").capitalize()
+
+        st.progress(progress_value)
+        st.caption(f"{status_label}: {progress_text}")
+
+        if task.get("status") in {"running", "queued", "cancelling"}:
+            col1, col2 = st.columns([1, 1])
+            with col1:
+                if st.button("Cancel Search", type="secondary"):
+                    cancel_current_search()
+                    st.rerun()
+            with col2:
+                if st.button("← Back", type="secondary"):
+                    st.session_state.step = 2
+                    st.rerun()
+        else:
+            if st.button("← Back", type="secondary"):
+                st.session_state.step = 2
+                st.rerun()
+
+        if st.session_state.search_error and task.get("status") in {"error", "cancelled"}:
+            st.error(st.session_state.search_error)
+            if st.button("Start Over", type="primary"):
+                st.session_state.search_task = None
+                st.session_state.search_error = None
+                st.session_state.step = 2
+                st.rerun()
+
+        if task.get("log"):
+            with st.expander("Live activity", expanded=False):
+                from datetime import datetime
+
+                for entry in reversed(task["log"][-15:]):
+                    timestamp = datetime.fromtimestamp(entry["timestamp"]).strftime("%H:%M:%S")
+                    stage = entry.get("stage") or "progress"
+                    st.write(f"[{timestamp}] {stage}: {entry['message']} ({entry['progress']*100:.0f}%)")
+
+        # Auto-refresh while running
+        if task.get("status") in {"running", "queued", "cancelling"}:
+            time.sleep(1.0)
             st.rerun()
 
 # Step 4: Results
@@ -421,15 +767,21 @@ elif st.session_state.step == 4:
     with col2:
         min_score = st.slider("Minimum match score", 0, 100, 50) / 100
 
-    # Job cards
-    st.subheader(f"Matching Jobs ({len(result.eligible_jobs)})")
+    # Apply filters and count
+    filtered_jobs = [
+        job for job in result.eligible_jobs
+        if (not filter_easy_apply or job.easy_apply) and job.match_score >= min_score
+    ]
 
-    for job in result.eligible_jobs:
-        # Apply filters
-        if filter_easy_apply and not job.easy_apply:
-            continue
-        if job.match_score < min_score:
-            continue
+    # Job cards with filtered count
+    total_eligible = len(result.eligible_jobs)
+    filtered_count = len(filtered_jobs)
+    if filtered_count < total_eligible:
+        st.subheader(f"Matching Jobs (Showing {filtered_count} of {total_eligible})")
+    else:
+        st.subheader(f"Matching Jobs ({total_eligible})")
+
+    for job in filtered_jobs:
 
         with st.expander(f"**{job.title}** at {job.company} - {job.match_score:.0%} match"):
             col1, col2 = st.columns([3, 1])
@@ -439,8 +791,69 @@ elif st.session_state.step == 4:
                 st.write(f"**Why it matches:** {job.match_reason}")
                 st.write(f"**Found via:** {job.search_query}")
 
-                if job.easy_apply:
+                platform = _platform_from_job(job.job_id, job.url)
+                if platform == "indeed" and job.easy_apply:
+                    st.success("Indeed Apply available")
+
+                    st.caption("Resume for this application")
+                    resume_upload = st.file_uploader(
+                        "Upload a PDF resume to use for this application (optional)",
+                        type=["pdf"],
+                        key=f"indeed_resume_upload_{job.job_id}",
+                        label_visibility="collapsed",
+                    )
+                    if resume_upload is not None:
+                        saved_path = _save_uploaded_pdf(
+                            resume_upload,
+                            Path("data/uploads") / f"indeed_resume_{job.job_id}.pdf",
+                        )
+                        st.session_state[f"selected_resume_{job.job_id}"] = saved_path
+                        st.success("Resume uploaded for this job")
+
+                    if st.button(
+                        "Open Indeed Apply (guided)",
+                        key=f"indeed_apply_{job.job_id}",
+                        type="primary",
+                        use_container_width=True,
+                    ):
+                        from platforms.indeed_apply import open_indeed_apply
+
+                        resume_pdf = st.session_state.get(f"selected_resume_{job.job_id}")
+                        with st.spinner("Opening Indeed Apply in a browser..."):
+                            apply_result = asyncio.run(
+                                open_indeed_apply(
+                                    job.url,
+                                    applicant=_get_applicant_data_from_db_or_settings(),
+                                    resume_pdf_path=resume_pdf,
+                                    headless=False,
+                                )
+                            )
+                        if apply_result.success:
+                            if apply_result.flow == "company_site":
+                                st.info("This job applies on the company site; opened in browser.")
+                            else:
+                                st.info("Continue the application in the opened browser (stops before submit).")
+                            st.caption(f"URL: {apply_result.final_url}")
+                        else:
+                            st.error(f"Indeed apply failed: {apply_result.error}")
+
+                elif platform == "linkedin" and job.easy_apply:
                     st.success("Easy Apply available")
+
+                    st.caption("Resume for this application")
+                    resume_upload = st.file_uploader(
+                        "Upload a PDF resume to use for this application (optional)",
+                        type=["pdf"],
+                        key=f"resume_upload_{job.job_id}",
+                        label_visibility="collapsed",
+                    )
+                    if resume_upload is not None:
+                        saved_path = _save_uploaded_pdf(
+                            resume_upload,
+                            Path("data/uploads") / f"resume_{job.job_id}.pdf",
+                        )
+                        st.session_state[f"selected_resume_{job.job_id}"] = saved_path
+                        st.success("Resume uploaded for this job")
 
                     # Check if already applied
                     already_applied = False
@@ -459,96 +872,105 @@ elif st.session_state.step == 4:
                         pass
 
                     if not already_applied:
+                        # Auto-use tailored CV - no user action needed
+                        if job.tailored_cv_path:
+                            tailored_pdf = Path(job.tailored_cv_path).with_suffix('.pdf')
+                            if tailored_pdf.exists():
+                                st.session_state[f"selected_resume_{job.job_id}"] = str(tailored_pdf)
+                                st.caption(f"📄 Resume: Tailored CV for this job")
+
                         # Only show Preview button if questions not yet loaded
                         if not st.session_state.get(f"ea_result_{job.job_id}"):
-                            if st.button("🎯 Preview Questions & Prepare Application", key=f"preview_btn_{job.job_id}", type="primary", use_container_width=True):
+                            if st.button("🎯 Apply with Tailored CV", key=f"preview_btn_{job.job_id}", type="primary", use_container_width=True):
                                 st.session_state[f"fetching_ea_{job.job_id}"] = True
 
-                    # Scrape questions if requested
-                    if st.session_state.get(f"fetching_ea_{job.job_id}"):
-                        with st.spinner("Opening browser and scraping Easy Apply form... (1-2 min)"):
-                            try:
-                                import asyncio
-                                from platforms.linkedin_easy_apply import scrape_easy_apply_questions
-                                from pipeline.answer_generator import generate_all_answers
+                        # Scrape questions if requested
+                        if st.session_state.get(f"fetching_ea_{job.job_id}"):
+                            with st.spinner("Opening browser and scraping Easy Apply form... (1-2 min)"):
+                                try:
+                                    import asyncio
+                                    from platforms.linkedin_easy_apply import scrape_easy_apply_questions
+                                    from pipeline.answer_generator import generate_all_answers
 
-                                # Get resume PDF path if available
-                                resume_pdf = None
-                                if job.tailored_cv_path:
-                                    from pathlib import Path
-                                    pdf_path = Path(job.tailored_cv_path).with_suffix('.pdf')
-                                    if pdf_path.exists():
-                                        resume_pdf = str(pdf_path)
+                                    # Get selected resume PDF path
+                                    resume_pdf = st.session_state.get(f"selected_resume_{job.job_id}")
+                                    # Fallback to tailored CV if no selection
+                                    if not resume_pdf and job.tailored_cv_path:
+                                        pdf_path = Path(job.tailored_cv_path).with_suffix('.pdf')
+                                        if pdf_path.exists():
+                                            resume_pdf = str(pdf_path)
 
-                                # Scrape questions
-                                scrape_result = asyncio.run(scrape_easy_apply_questions(
-                                    job.url,
-                                    resume_pdf_path=resume_pdf
-                                ))
+                                    # Scrape questions
+                                    scrape_result = asyncio.run(scrape_easy_apply_questions(
+                                        job.url,
+                                        resume_pdf_path=resume_pdf
+                                    ))
 
-                                if scrape_result.success:
-                                    # Convert FormField objects to dicts
-                                    questions_data = [
-                                        {
-                                            'label': q.label,
-                                            'field_type': q.field_type,
-                                            'required': q.required,
-                                            'options': q.options,
-                                            'page': q.page_number,
+                                    if scrape_result.success:
+                                        # Convert FormField objects to dicts
+                                        questions_data = [
+                                            {
+                                                'label': q.label,
+                                                'field_type': q.field_type,
+                                                'required': q.required,
+                                                'options': q.options,
+                                                'page': q.page_number,
+                                            }
+                                            for q in scrape_result.questions
+                                        ]
+
+                                        # Generate answers
+                                        answered = generate_all_answers(
+                                            questions=questions_data,
+                                            resume_data=st.session_state.get("parsed_resume", {}),
+                                            user_profile_id=st.session_state.get("user_profile_id"),
+                                            job_location=job.location,
+                                            job_title=job.title,
+                                            company=job.company,
+                                        )
+
+                                        st.session_state[f"ea_result_{job.job_id}"] = {
+                                            'success': True,
+                                            'questions': answered,
+                                            'pages': scrape_result.pages_traversed,
                                         }
-                                        for q in scrape_result.questions
-                                    ]
+                                    else:
+                                        st.session_state[f"ea_result_{job.job_id}"] = {
+                                            'success': False,
+                                            'error': scrape_result.error,
+                                        }
 
-                                    # Generate answers
-                                    answered = generate_all_answers(
-                                        questions=questions_data,
-                                        resume_data=st.session_state.get("parsed_resume", {}),
-                                        user_profile_id=st.session_state.get("user_profile_id"),
-                                        job_location=job.location,
-                                        job_title=job.title,
-                                        company=job.company,
-                                    )
+                                    st.session_state[f"fetching_ea_{job.job_id}"] = False
+                                    st.rerun()
 
-                                    st.session_state[f"ea_result_{job.job_id}"] = {
-                                        'success': True,
-                                        'questions': answered,
-                                        'pages': scrape_result.pages_traversed,
-                                    }
+                                except Exception as e:
+                                    st.error(f"Failed to scrape questions: {e}")
+                                    st.session_state[f"fetching_ea_{job.job_id}"] = False
+
+                        # Display results and review UI
+                        ea_result = st.session_state.get(f"ea_result_{job.job_id}")
+                        if ea_result:
+                            st.divider()
+                            if not ea_result.get("success"):
+                                st.error(f"Failed to scrape: {ea_result.get('error', 'Unknown error')}")
+                            else:
+                                answered_questions = ea_result.get("questions") or []
+                                if not answered_questions:
+                                    st.warning("No questions found. The form might be pre-filled.")
                                 else:
-                                    st.session_state[f"ea_result_{job.job_id}"] = {
-                                        'success': False,
-                                        'error': scrape_result.error,
-                                    }
+                                    st.subheader("📝 Review & Edit Answers")
+                                    st.caption("Review the auto-generated answers below. Edit any that need correction, then click Apply.")
 
-                                st.session_state[f"fetching_ea_{job.job_id}"] = False
-                                st.rerun()
+                                    st.info(f"Found {len(answered_questions)} questions across {ea_result.get('pages', '?')} pages")
 
-                            except Exception as e:
-                                st.error(f"Failed to scrape questions: {e}")
-                                st.session_state[f"fetching_ea_{job.job_id}"] = False
-
-                    # Display results and review UI
-                    if st.session_state.get(f"ea_result_{job.job_id}"):
-                        ea_result = st.session_state[f"ea_result_{job.job_id}"]
-                        st.divider()
-
-                        if ea_result.get("success"):
-                            answered_questions = ea_result.get("questions", [])
-
-                            if answered_questions:
-                                st.subheader("📝 Review & Edit Answers")
-                                st.caption("Review the auto-generated answers below. Edit any that need correction, then click Apply.")
-
-                                st.info(f"Found {len(answered_questions)} questions across {ea_result.get('pages', '?')} pages")
-
-                                # Display Q&A with editable fields
-                                current_page = 0
-                                for i, aq in enumerate(answered_questions):
-                                    # Page separator - handle both object and dict
-                                    page_num = getattr(aq, 'page_number', None) or (aq.get('page_number', 1) if isinstance(aq, dict) else 1)
-                                    if page_num != current_page:
-                                        current_page = page_num
-                                        st.markdown(f"**--- Page {current_page} ---**")
+                                    # Display Q&A with editable fields
+                                    current_page = 0
+                                    for i, aq in enumerate(answered_questions):
+                                        # Page separator - handle both object and dict
+                                        page_num = getattr(aq, 'page_number', None) or (aq.get('page_number', 1) if isinstance(aq, dict) else 1)
+                                        if page_num != current_page:
+                                            current_page = page_num
+                                            st.markdown(f"**--- Page {current_page} ---**")
 
                                     # Get attributes safely (handle both object and dict)
                                     if isinstance(aq, dict):
@@ -585,16 +1007,41 @@ elif st.session_state.step == 4:
                                             st.caption(f"Options: {', '.join(aq_options[:5])}")
 
                                     with col_a:
-                                        # Always show editable field
-                                        if aq_field_type == 'select' and aq_options:
-                                            default_idx = aq_options.index(aq_answer) if aq_answer in aq_options else 0
-                                            edited = st.selectbox(
-                                                f"Answer for {aq_label}",
-                                                aq_options,
-                                                index=default_idx,
-                                                key=f"edit_{job.job_id}_{i}",
-                                                label_visibility="collapsed"
+                                        # Show appropriate input based on field type
+                                        if aq_field_type in ['select', 'radio'] and aq_options:
+                                            # Use radio buttons for radio type, selectbox for select
+                                            if aq_field_type == 'radio':
+                                                default_idx = aq_options.index(aq_answer) if aq_answer in aq_options else 0
+                                                edited = st.radio(
+                                                    f"Answer for {aq_label}",
+                                                    aq_options,
+                                                    index=default_idx,
+                                                    key=f"edit_{job.job_id}_{i}",
+                                                    label_visibility="collapsed",
+                                                    horizontal=True
+                                                )
+                                            else:
+                                                default_idx = aq_options.index(aq_answer) if aq_answer in aq_options else 0
+                                                edited = st.selectbox(
+                                                    f"Answer for {aq_label}",
+                                                    aq_options,
+                                                    index=default_idx,
+                                                    key=f"edit_{job.job_id}_{i}",
+                                                    label_visibility="collapsed"
+                                                )
+                                        elif aq_field_type == 'checkbox':
+                                            edited = st.checkbox(
+                                                aq_label,
+                                                value=aq_answer.lower() in ['true', 'yes', '1', 'checked'],
+                                                key=f"edit_{job.job_id}_{i}"
                                             )
+                                            edited = "Yes" if edited else "No"
+                                        elif aq_field_type == 'file':
+                                            # File upload handled automatically with tailored CV
+                                            resume_pdf = st.session_state.get(f"selected_resume_{job.job_id}", "")
+                                            if resume_pdf:
+                                                st.success(f"📄 {Path(resume_pdf).name}")
+                                            # Don't set edited - file fields handled separately
                                         elif aq_field_type == 'textarea':
                                             edited = st.text_area(
                                                 f"Answer for {aq_label}",
@@ -611,24 +1058,20 @@ elif st.session_state.step == 4:
                                             )
                                         st.caption(f"{conf_badge}")
 
-                                # Action buttons
-                                st.divider()
-                                col_submit, col_clear = st.columns(2)
-                                with col_submit:
-                                    if st.button("🚀 Submit Application", key=f"submit_{job.job_id}", type="primary", use_container_width=True):
-                                        st.session_state[f"submitting_{job.job_id}"] = True
-                                        st.rerun()
+                                    # Action buttons
+                                    st.divider()
+                                    col_submit, col_clear = st.columns(2)
+                                    with col_submit:
+                                        if st.button("🚀 Submit Application", key=f"submit_{job.job_id}", type="primary", use_container_width=True):
+                                            st.session_state[f"submitting_{job.job_id}"] = True
+                                            st.rerun()
 
-                                with col_clear:
-                                    if st.button("🔄 Re-scan Questions", key=f"clear_ea_{job.job_id}", use_container_width=True):
-                                        if f"ea_result_{job.job_id}" in st.session_state:
-                                            del st.session_state[f"ea_result_{job.job_id}"]
-                                        st.session_state[f"fetching_ea_{job.job_id}"] = True
-                                        st.rerun()
-                            else:
-                                st.warning("No questions found. The form might be pre-filled.")
-                        else:
-                            st.error(f"Failed to scrape: {ea_result.get('error', 'Unknown error')}")
+                                    with col_clear:
+                                        if st.button("🔄 Re-scan Form", key=f"clear_ea_{job.job_id}", use_container_width=True):
+                                            if f"ea_result_{job.job_id}" in st.session_state:
+                                                del st.session_state[f"ea_result_{job.job_id}"]
+                                            st.session_state[f"fetching_ea_{job.job_id}"] = True
+                                            st.rerun()
 
                     # Handle submission
                     if st.session_state.get(f"submitting_{job.job_id}"):
@@ -669,10 +1112,10 @@ elif st.session_state.step == 4:
                                     else:
                                         answers_dict[aq_label] = aq_answer
 
-                                # Get resume PDF
-                                resume_pdf = None
-                                if job.tailored_cv_path:
-                                    from pathlib import Path
+                                # Get selected resume PDF
+                                resume_pdf = st.session_state.get(f"selected_resume_{job.job_id}")
+                                # Fallback to tailored CV if no selection
+                                if not resume_pdf and job.tailored_cv_path:
                                     pdf_path = Path(job.tailored_cv_path).with_suffix('.pdf')
                                     if pdf_path.exists():
                                         resume_pdf = str(pdf_path)
@@ -696,7 +1139,7 @@ elif st.session_state.step == 4:
                                             job_id=job.job_id,
                                             status=ApplicationStatus.SUBMITTED,
                                             applied_at=datetime.utcnow(),
-                                            resume_version=job.tailored_cv_path,
+                                            resume_version=resume_pdf or job.tailored_cv_path,
                                         )
                                         app_session.add(new_app)
                                         app_session.commit()
@@ -719,7 +1162,12 @@ elif st.session_state.step == 4:
                                 st.error(f"Submission error: {e}")
                                 st.session_state[f"submitting_{job.job_id}"] = False
 
-                st.markdown(f"[View on LinkedIn]({job.url})")
+                if platform == "linkedin":
+                    st.markdown(f"[View on LinkedIn]({job.url})")
+                elif platform == "indeed":
+                    st.markdown(f"[View on Indeed]({job.url})")
+                else:
+                    st.markdown(f"[View Job]({job.url})")
 
             with col2:
                 st.metric("Match", f"{job.match_score:.0%}")
@@ -861,7 +1309,7 @@ with st.sidebar:
                 "Argentina", "Austria", "Belgium", "Brazil", "Chile", "China",
                 "Colombia", "Czech Republic", "Denmark", "Egypt", "Finland",
                 "Greece", "Hong Kong", "Hungary", "India", "Indonesia", "Israel",
-                "Italy", "Japan", "Luxembourg", "Malaysia", "Mexico", "New Zealand",
+                "Italy", "Japan", "Jordan", "Luxembourg", "Malaysia", "Mexico", "New Zealand",
                 "Norway", "Pakistan", "Philippines", "Poland", "Portugal", "Qatar",
                 "Romania", "Russia", "Saudi Arabia", "South Africa", "South Korea",
                 "Spain", "Taiwan", "Thailand", "Turkey", "UAE", "Ukraine", "Vietnam"
@@ -975,8 +1423,27 @@ with st.sidebar:
     else:
         st.warning("LinkedIn: Not connected")
 
+    if check_indeed_session():
+        st.success("Indeed: Connected")
+    else:
+        st.warning("Indeed: Not connected")
+
     if st.session_state.parsed_resume:
         st.info(f"CV: {st.session_state.parsed_resume.get('name', 'Loaded')}")
+
+    st.markdown("---")
+
+    st.subheader("Logins")
+    col_login_1, col_login_2 = st.columns(2)
+    with col_login_1:
+        if st.button("Login LinkedIn", use_container_width=True):
+            import subprocess
+            subprocess.Popen([sys.executable, str(Path(__file__).parent.parent / "simple_login.py"), "linkedin"])
+            st.info("Browser opened for LinkedIn login.")
+    with col_login_2:
+        if st.button("Login Indeed", use_container_width=True):
+            _open_manual_browser_login_for_platform("indeed", "https://secure.indeed.com/account/login")
+            st.info("Browser opened for Indeed login (manual browser).")
 
     st.markdown("---")
 
@@ -1024,6 +1491,22 @@ if st.session_state.show_history:
 
         for run in runs:
             with st.expander(f"Run #{run.id}: {run.resume_name} - {run.created_at.strftime('%Y-%m-%d %H:%M')}", expanded=False):
+                # Restore full state (chat-like) if snapshot exists
+                snapshot_row = session.query(RunSnapshot).filter(RunSnapshot.run_id == run.id).first()
+                if snapshot_row:
+                    if st.button(f"Open Run #{run.id}", key=f"open_run_{run.id}", type="primary"):
+                        import json as _json
+
+                        snapshot = _json.loads(snapshot_row.snapshot_json)
+                        st.session_state.parsed_resume = snapshot.get("parsed_resume")
+                        st.session_state.resume_path = snapshot.get("resume_path")
+                        st.session_state.selected_titles = snapshot.get("selected_titles", [])
+                        st.session_state.location = snapshot.get("location", "Remote")
+                        st.session_state.search_results = _result_from_snapshot(snapshot)
+                        st.session_state.show_history = False
+                        st.session_state.step = 4
+                        st.rerun()
+
                 col1, col2, col3, col4 = st.columns(4)
                 with col1:
                     st.metric("Total Jobs", run.total_jobs_found)
@@ -1096,83 +1579,288 @@ if st.session_state.show_history:
                 else:
                     st.info("No tailored CVs saved for this run.")
 
-                # Jobs with model justifications
+                # Jobs - displayed like main results
                 jobs = session.query(Job).join(Run.jobs).filter(Run.id == run.id).all()
                 if jobs:
-                    with st.expander(f"Jobs ({len(jobs)}) with Model Justifications"):
-                        for job in jobs:
-                            st.markdown(f"##### {job.title} at {job.company}")
-                            col1, col2 = st.columns(2)
+                    st.subheader(f"Jobs ({len(jobs)})")
+
+                    # Filter for eligible only
+                    eligible_jobs = [j for j in jobs if j.bouncer_eligible]
+
+                    for job in eligible_jobs:
+                        # Find tailored CV for this job
+                        job_cv = session.query(TailoredCV).filter(
+                            TailoredCV.run_id == run.id,
+                            TailoredCV.job_id == job.id
+                        ).first()
+
+                        match_score = job.bouncer_confidence or 0.5
+
+                        with st.expander(f"**{job.title}** at {job.company} - {match_score:.0%} match"):
+                            col1, col2 = st.columns([3, 1])
+
                             with col1:
-                                st.markdown(f"**Location:** {job.location}")
-                                st.markdown(f"**Eligible:** {'✅' if job.bouncer_eligible else '❌'}")
-                                if job.bouncer_confidence:
-                                    st.markdown(f"**Confidence:** {job.bouncer_confidence:.0%}")
-                            with col2:
-                                st.markdown(f"**URL:** [Link]({job.url})")
-                                if job.is_easy_apply:
-                                    st.markdown("**Easy Apply:** ✅")
-                                    
-                                    # Easy Apply Question Helper button for history jobs
-                                    ea_btn_key = f"hist_ea_{run.id}_{job.id}"
-                                    result_key = f"hist_ea_result_{run.id}_{job.id}"
-                                    
-                                    if result_key not in st.session_state:
-                                        if st.button("🎯 Get Answers", key=ea_btn_key):
-                                            # Execute inline - no rerun
-                                            with st.spinner("Scraping Easy Apply questions... (1-2 min)"):
+                                st.write(f"**Location:** {job.location}")
+                                if job.bouncer_reason:
+                                    st.write(f"**Why it matches:** {job.bouncer_reason}")
+
+                                if job.is_easy_apply and job.platform == "linkedin":
+                                    st.success("Easy Apply available")
+
+                                    # Check if already applied
+                                    from database.models import Application, ApplicationStatus
+                                    existing_app = session.query(Application).filter(
+                                        Application.job_id == job.id,
+                                        Application.status == ApplicationStatus.SUBMITTED
+                                    ).first()
+
+                                    if existing_app:
+                                        st.info(f"Already applied on {existing_app.applied_at.strftime('%Y-%m-%d')}")
+                                    else:
+                                        # Auto-use tailored CV - same as main view
+                                        resume_pdf = None
+                                        if job_cv and job_cv.pdf_path and Path(job_cv.pdf_path).exists():
+                                            resume_pdf = job_cv.pdf_path
+                                            st.session_state[f"hist_selected_resume_{run.id}_{job.id}"] = resume_pdf
+                                            st.caption(f"📄 Resume: Tailored CV for this job")
+
+                                        resume_upload = st.file_uploader(
+                                            "Upload a PDF resume to use for this application (optional)",
+                                            type=["pdf"],
+                                            key=f"hist_resume_upload_{run.id}_{job.id}",
+                                        )
+                                        if resume_upload is not None:
+                                            saved_path = _save_uploaded_pdf(
+                                                resume_upload,
+                                                Path("data/uploads") / f"resume_hist_{run.id}_{job.id}.pdf",
+                                            )
+                                            st.session_state[f"hist_selected_resume_{run.id}_{job.id}"] = saved_path
+                                            resume_pdf = saved_path
+                                            st.success("Resume uploaded for this job")
+
+                                        # Apply button - same label as main view
+                                        if not st.session_state.get(f"hist_ea_result_{run.id}_{job.id}"):
+                                            if st.button("🎯 Apply with Tailored CV", key=f"hist_preview_{run.id}_{job.id}", type="primary", use_container_width=True):
+                                                st.session_state[f"hist_fetching_{run.id}_{job.id}"] = True
+
+                                        # Fetch questions
+                                        if st.session_state.get(f"hist_fetching_{run.id}_{job.id}"):
+                                            with st.spinner("Scraping Easy Apply form... (1-2 min)"):
                                                 try:
                                                     import asyncio
-                                                    from platforms.linkedin import LinkedInPlatform
-                                                    from platforms.base_platform import JobListing as BaseJobListing
-                                                    from core.browser_agent import create_browser_agent
-                                                    
-                                                    job_listing = BaseJobListing(
-                                                        id=str(job.id),
-                                                        platform="linkedin",
-                                                        title=job.title,
-                                                        company=job.company,
-                                                        location=job.location or "Remote",
-                                                        url=job.url,
-                                                        easy_apply=True,
-                                                    )
-                                                    
-                                                    agent = create_browser_agent()
-                                                    platform = LinkedInPlatform(agent, {})
-                                                    
-                                                    result_ea = asyncio.run(platform.scrape_easy_apply_questions(
-                                                        job_listing,
-                                                        resume_context=""
+                                                    from platforms.linkedin_easy_apply import scrape_easy_apply_questions
+                                                    from pipeline.answer_generator import generate_all_answers
+
+                                                    scrape_result = asyncio.run(scrape_easy_apply_questions(
+                                                        job.url,
+                                                        resume_pdf_path=resume_pdf
                                                     ))
-                                                    
-                                                    st.session_state[result_key] = result_ea
-                                                    st.rerun()  # Only rerun after success to show results
-                                                    
+
+                                                    if scrape_result.success:
+                                                        questions_data = [
+                                                            {'label': q.label, 'field_type': q.field_type, 'required': q.required, 'options': q.options, 'page': q.page_number}
+                                                            for q in scrape_result.questions
+                                                        ]
+
+                                                        answered = generate_all_answers(
+                                                            questions=questions_data,
+                                                            resume_data=st.session_state.get("parsed_resume", {}),
+                                                            user_profile_id=st.session_state.get("user_profile_id"),
+                                                            job_location=job.location,
+                                                            job_title=job.title,
+                                                            company=job.company,
+                                                        )
+
+                                                        st.session_state[f"hist_ea_result_{run.id}_{job.id}"] = {
+                                                            'success': True,
+                                                            'questions': answered,
+                                                            'pages': scrape_result.pages_traversed,
+                                                        }
+                                                    else:
+                                                        st.session_state[f"hist_ea_result_{run.id}_{job.id}"] = {
+                                                            'success': False,
+                                                            'error': scrape_result.error,
+                                                        }
+
+                                                    st.session_state[f"hist_fetching_{run.id}_{job.id}"] = False
+                                                    st.rerun()
                                                 except Exception as e:
                                                     st.error(f"Failed: {e}")
-                                    else:
-                                        # Show results if available
-                                        ea_result = st.session_state[result_key]
-                                        st.subheader("📋 Easy Apply Answers")
-                                        
-                                        if ea_result.get("success"):
-                                            for q in ea_result.get("questions", []):
-                                                conf_color = {"high": "🟢", "medium": "🟡", "low": "🔴"}.get(q.get("confidence", "medium"), "⚪")
-                                                st.markdown(f"**{q.get('label')}**")
-                                                st.code(q.get("suggested_answer", ""), language=None)
-                                                st.caption(f"{conf_color} {q.get('confidence', 'medium')}")
+                                                    st.session_state[f"hist_fetching_{run.id}_{job.id}"] = False
+
+                                # Show Easy Apply results & handle submission
+                                if st.session_state.get(f"hist_ea_result_{run.id}_{job.id}"):
+                                            ea_result = st.session_state[f"hist_ea_result_{run.id}_{job.id}"]
+                                            st.divider()
+
+                                            if ea_result.get("success"):
+                                                answered_questions = ea_result.get("questions", [])
+
+                                                # Handle submission
+                                                if st.session_state.get(f"hist_submitting_{run.id}_{job.id}"):
+                                                    with st.spinner("Submitting application..."):
+                                                        try:
+                                                            from platforms.linkedin_easy_apply import submit_easy_apply
+                                                            from pipeline.answer_generator import AnswerGenerator
+
+                                                            # Collect edited answers
+                                                            answers_dict = {}
+                                                            for i, aq in enumerate(answered_questions):
+                                                                if isinstance(aq, dict):
+                                                                    aq_label = aq.get('label', '')
+                                                                    aq_answer = aq.get('answer', '')
+                                                                    aq_field_type = aq.get('field_type', 'text')
+                                                                else:
+                                                                    aq_label = getattr(aq, 'label', '')
+                                                                    aq_answer = getattr(aq, 'answer', '')
+                                                                    aq_field_type = getattr(aq, 'field_type', 'text')
+
+                                                                if aq_field_type != 'file':
+                                                                    edited_key = f"hist_edit_{run.id}_{job.id}_{i}"
+                                                                    if edited_key in st.session_state:
+                                                                        answers_dict[aq_label] = st.session_state[edited_key]
+                                                                    else:
+                                                                        answers_dict[aq_label] = aq_answer
+
+                                                            submit_result = asyncio.run(submit_easy_apply(
+                                                                job.url,
+                                                                answers_dict,
+                                                                resume_pdf_path=resume_pdf
+                                                            ))
+
+                                                            if submit_result.success:
+                                                                st.success("Application submitted!")
+                                                                try:
+                                                                    from datetime import datetime
+                                                                    new_app = Application(
+                                                                        job_id=job.id,
+                                                                        status=ApplicationStatus.SUBMITTED,
+                                                                        applied_at=datetime.utcnow(),
+                                                                        resume_version=resume_pdf,
+                                                                    )
+                                                                    session.add(new_app)
+                                                                    session.commit()
+                                                                except:
+                                                                    pass
+                                                                del st.session_state[f"hist_ea_result_{run.id}_{job.id}"]
+                                                                st.session_state[f"hist_submitting_{run.id}_{job.id}"] = False
+                                                                st.rerun()
+                                                            else:
+                                                                st.error(f"Submission failed: {submit_result.error}")
+                                                                st.session_state[f"hist_submitting_{run.id}_{job.id}"] = False
+                                                        except Exception as e:
+                                                            st.error(f"Error: {e}")
+                                                            st.session_state[f"hist_submitting_{run.id}_{job.id}"] = False
+
+                                                elif answered_questions:
+                                                    st.subheader("📝 Review & Edit Answers")
+                                                    st.info(f"Found {len(answered_questions)} questions across {ea_result.get('pages', '?')} pages")
+
+                                                    current_page = 0
+                                                    for i, aq in enumerate(answered_questions):
+                                                        page_num = getattr(aq, 'page_number', 1) if not isinstance(aq, dict) else aq.get('page_number', 1)
+                                                        if page_num != current_page:
+                                                            current_page = page_num
+                                                            st.markdown(f"**--- Page {current_page} ---**")
+
+                                                        if isinstance(aq, dict):
+                                                            aq_label, aq_field_type, aq_answer = aq.get('label', ''), aq.get('field_type', 'text'), aq.get('answer', '')
+                                                            aq_options, aq_confidence, aq_required = aq.get('options', []), aq.get('confidence', 0.5), aq.get('required', False)
+                                                        else:
+                                                            aq_label, aq_field_type, aq_answer = getattr(aq, 'label', ''), getattr(aq, 'field_type', 'text'), getattr(aq, 'answer', '')
+                                                            aq_options, aq_confidence, aq_required = getattr(aq, 'options', []), getattr(aq, 'confidence', 0.5), getattr(aq, 'required', False)
+
+                                                        conf_badge = "🟢 High" if aq_confidence >= 0.8 else ("🟡 Medium" if aq_confidence >= 0.5 else "🔴 Low")
+
+                                                        col_q, col_a = st.columns([2, 3])
+                                                        with col_q:
+                                                            req_mark = " *" if aq_required else ""
+                                                            st.markdown(f"**{aq_label}**{req_mark}")
+                                                        with col_a:
+                                                            if aq_field_type in ['select', 'radio'] and aq_options:
+                                                                default_idx = aq_options.index(aq_answer) if aq_answer in aq_options else 0
+                                                                if aq_field_type == 'radio':
+                                                                    st.radio("Select", aq_options, index=default_idx, key=f"hist_edit_{run.id}_{job.id}_{i}", horizontal=True, label_visibility="collapsed")
+                                                                else:
+                                                                    st.selectbox("Select", aq_options, index=default_idx, key=f"hist_edit_{run.id}_{job.id}_{i}", label_visibility="collapsed")
+                                                            elif aq_field_type == 'checkbox':
+                                                                checked = aq_answer.lower() in ['true', 'yes', '1']
+                                                                st.checkbox("Yes", value=checked, key=f"hist_edit_{run.id}_{job.id}_{i}")
+                                                            elif aq_field_type == 'file':
+                                                                if resume_pdf:
+                                                                    st.success(f"📄 {Path(resume_pdf).name}")
+                                                            elif aq_field_type == 'textarea':
+                                                                st.text_area("Answer", value=aq_answer, key=f"hist_edit_{run.id}_{job.id}_{i}", label_visibility="collapsed")
+                                                            else:
+                                                                st.text_input("Answer", value=aq_answer, key=f"hist_edit_{run.id}_{job.id}_{i}", label_visibility="collapsed")
+                                                            st.caption(conf_badge)
+
+                                                    # Action buttons
+                                                    st.divider()
+                                                    col_sub, col_clr = st.columns(2)
+                                                    with col_sub:
+                                                        if st.button("🚀 Submit Application", key=f"hist_submit_{run.id}_{job.id}", type="primary", use_container_width=True):
+                                                            st.session_state[f"hist_submitting_{run.id}_{job.id}"] = True
+                                                            st.rerun()
+                                                    with col_clr:
+                                                        if st.button("🔄 Re-scan Form", key=f"hist_rescan_{run.id}_{job.id}", use_container_width=True):
+                                                            del st.session_state[f"hist_ea_result_{run.id}_{job.id}"]
+                                                            st.session_state[f"hist_fetching_{run.id}_{job.id}"] = True
+                                                            st.rerun()
+                                            else:
+                                                st.error(f"Failed: {ea_result.get('error', 'Unknown')}")
+
+                                st.markdown(f"[View on LinkedIn]({job.url})")
+
+                                if job.is_easy_apply and job.platform == "indeed":
+                                    st.success("Indeed Apply available")
+
+                                    resume_upload = st.file_uploader(
+                                        "Upload a PDF resume to use for this application (optional)",
+                                        type=["pdf"],
+                                        key=f"hist_indeed_resume_upload_{run.id}_{job.id}",
+                                    )
+                                    resume_pdf = None
+                                    if resume_upload is not None:
+                                        resume_pdf = _save_uploaded_pdf(
+                                            resume_upload,
+                                            Path("data/uploads") / f"resume_hist_{run.id}_{job.id}_indeed.pdf",
+                                        )
+                                        st.success("Resume uploaded for this job")
+
+                                    if st.button("Open Indeed Apply (guided)", key=f"hist_indeed_apply_{run.id}_{job.id}", type="primary", use_container_width=True):
+                                        from platforms.indeed_apply import open_indeed_apply
+
+                                        with st.spinner("Opening Indeed Apply in a browser..."):
+                                            apply_result = asyncio.run(
+                                                open_indeed_apply(
+                                                    job.url,
+                                                    applicant=_get_applicant_data_from_db_or_settings(),
+                                                    resume_pdf_path=resume_pdf,
+                                                    headless=False,
+                                                )
+                                            )
+                                        if apply_result.success:
+                                            st.info("Continue the application in the opened browser (stops before submit).")
+                                            st.caption(f"URL: {apply_result.final_url}")
                                         else:
-                                            st.error(ea_result.get("error", "Unknown error"))
-                                        
-                                        if st.button("Clear", key=f"hist_clear_ea_{run.id}_{job.id}"):
-                                            del st.session_state[result_key]
-                                            st.rerun()
+                                            st.error(f"Indeed apply failed: {apply_result.error}")
 
-                            if job.bouncer_reason:
-                                st.markdown("**Model Justification:**")
-                                st.info(job.bouncer_reason)
+                            with col2:
+                                st.metric("Match", f"{match_score:.0%}")
 
-                            st.divider()
+                            # Tailored CV download
+                            if job_cv:
+                                st.divider()
+                                st.subheader("Tailored CV")
+                                col_tex, col_pdf = st.columns(2)
+                                with col_tex:
+                                    if job_cv.latex_content:
+                                        st.download_button("Download LaTeX", job_cv.latex_content, file_name=Path(job_cv.file_path).name, key=f"hist_dl_tex_{run.id}_{job.id}")
+                                with col_pdf:
+                                    if job_cv.pdf_path and Path(job_cv.pdf_path).exists():
+                                        with open(job_cv.pdf_path, "rb") as f:
+                                            st.download_button("Download PDF", f.read(), file_name=Path(job_cv.pdf_path).name, mime="application/pdf", key=f"hist_dl_pdf_{run.id}_{job.id}")
 
     session.close()
     st.stop()  # Don't show the rest of the UI when viewing history

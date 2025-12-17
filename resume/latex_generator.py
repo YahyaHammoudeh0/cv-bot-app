@@ -1,5 +1,6 @@
 """Generate LaTeX resume from structured data."""
 
+import os
 import subprocess
 import tempfile
 import shutil
@@ -58,8 +59,16 @@ class LaTeXResumeGenerator:
 \usepackage{enumitem}
 \usepackage{hyperref}
 \usepackage{titlesec}
-\usepackage{fontawesome5}
 \usepackage{xcolor}
+\IfFileExists{fontawesome5.sty}{
+    \usepackage{fontawesome5}
+}{
+    % Fallback when texlive-fontawesome isn't installed
+    \newcommand{\faEnvelope}{}
+    \newcommand{\faPhone}{}
+    \newcommand{\faLinkedin}{}
+    \newcommand{\faGithub}{}
+}
 
 % Colors
 \definecolor{primary}{RGB}{0, 79, 144}
@@ -271,6 +280,9 @@ def compile_latex_to_pdf(latex_path: str, output_path: Optional[str] = None) -> 
     else:
         pdf_path = latex_path.with_suffix('.pdf')
 
+    # Determine LaTeX engine
+    engine = os.getenv("LATEX_ENGINE", "pdflatex")
+
     # Create a temporary directory for compilation
     with tempfile.TemporaryDirectory() as temp_dir:
         temp_dir = Path(temp_dir)
@@ -294,24 +306,68 @@ def compile_latex_to_pdf(latex_path: str, output_path: Optional[str] = None) -> 
                     if not dest.exists():  # Don't overwrite if already copied
                         shutil.copy(dep_file, dest)
 
-        try:
-            # Run pdflatex twice (for references)
+        def run_engine_twice() -> Optional[subprocess.CompletedProcess]:
+            last: Optional[subprocess.CompletedProcess] = None
             for i in range(2):
                 result = subprocess.run(
                     [
-                        'pdflatex',
-                        '-interaction=nonstopmode',
-                        '-halt-on-error',
-                        temp_tex.name
+                        engine,
+                        "-interaction=nonstopmode",
+                        "-halt-on-error",
+                        "-file-line-error",
+                        temp_tex.name,
                     ],
                     cwd=temp_dir,
                     capture_output=True,
                     text=True,
-                    timeout=60
+                    timeout=60,
                 )
+                last = result
 
-                if result.returncode != 0 and i == 1:
-                    logger.warning(f"pdflatex warning (may still work): {result.stderr[:500]}")
+                if result.returncode != 0:
+                    snippet = (result.stderr or result.stdout or "")[:2000]
+                    if i == 1:
+                        logger.warning(f"{engine} warning (may still work): {snippet}")
+                    else:
+                        logger.warning(f"{engine} run {i+1} returned {result.returncode}: {snippet}")
+            return last
+
+        def ensure_fontawesome_fallback():
+            content = temp_tex.read_text(errors="ignore")
+            if "\\usepackage{fontawesome5}" in content:
+                content = content.replace(
+                    "\\usepackage{fontawesome5}",
+                    "\\IfFileExists{fontawesome5.sty}{%\n"
+                    "    \\usepackage{fontawesome5}\n"
+                    "}{%\n"
+                    "    \\newcommand{\\faEnvelope}{}\n"
+                    "    \\newcommand{\\faPhone}{}\n"
+                    "    \\newcommand{\\faLinkedin}{}\n"
+                    "    \\newcommand{\\faGithub}{}\n"
+                    "}\n",
+                )
+                temp_tex.write_text(content)
+                return
+
+            anchor = "\\usepackage{titlesec}"
+            if anchor in content:
+                content = content.replace(
+                    anchor,
+                    anchor
+                    + "\n"
+                    + "\\IfFileExists{fontawesome5.sty}{%\n"
+                    + "    \\usepackage{fontawesome5}\n"
+                    + "}{%\n"
+                    + "    \\newcommand{\\faEnvelope}{}\n"
+                    + "    \\newcommand{\\faPhone}{}\n"
+                    + "    \\newcommand{\\faLinkedin}{}\n"
+                    + "    \\newcommand{\\faGithub}{}\n"
+                    + "}\n",
+                )
+                temp_tex.write_text(content)
+
+        try:
+            last_result = run_engine_twice()
 
             # Check if PDF was generated
             temp_pdf = temp_tex.with_suffix('.pdf')
@@ -321,14 +377,38 @@ def compile_latex_to_pdf(latex_path: str, output_path: Optional[str] = None) -> 
                 logger.info(f"PDF generated: {pdf_path}")
                 return str(pdf_path)
             else:
-                logger.error("PDF not generated - check LaTeX errors")
+                combined = ((last_result.stderr if last_result else "") or "") + "\n" + ((last_result.stdout if last_result else "") or "")
+                if "fontawesome5.sty" in combined and "not found" in combined.lower():
+                    logger.warning("Missing fontawesome5 package detected; retrying with fallback definitions")
+                    ensure_fontawesome_fallback()
+                    last_result = run_engine_twice()
+                    temp_pdf = temp_tex.with_suffix(".pdf")
+                    if temp_pdf.exists():
+                        shutil.move(str(temp_pdf), str(pdf_path))
+                        logger.info(f"PDF generated: {pdf_path}")
+                        return str(pdf_path)
+
+                snippet = ""
+                if last_result is not None:
+                    snippet = (last_result.stderr or last_result.stdout or "")[:4000]
+                logger.error(f"PDF not generated - check LaTeX errors. {snippet}")
+
+                # Persist compilation artifacts for debugging
+                try:
+                    debug_root = Path(__file__).parent.parent / "data" / "latex_failed"
+                    debug_root.mkdir(parents=True, exist_ok=True)
+                    debug_dir = debug_root / f"{latex_path.stem}-{int(__import__('time').time())}"
+                    shutil.copytree(temp_dir, debug_dir, dirs_exist_ok=True)
+                    logger.error(f"Saved LaTeX failure artifacts to: {debug_dir}")
+                except Exception as exc:
+                    logger.warning(f"Failed to persist LaTeX debug artifacts: {exc}")
                 return None
 
         except subprocess.TimeoutExpired:
-            logger.error("pdflatex timed out")
+            logger.error(f"{engine} timed out")
             return None
         except FileNotFoundError:
-            logger.error("pdflatex not found - is texlive installed?")
+            logger.error(f"{engine} not found - is texlive installed?")
             return None
         except Exception as e:
             logger.error(f"PDF compilation failed: {e}")
